@@ -2,19 +2,6 @@
   <p><a href="README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | 日本語</p>
 
   <p>
-    <a href="https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299"><img src="assets/badge-qq.svg" alt="QQ 群 1131573299" /></a>
-    <a href="https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP"><img src="assets/badge-wechat.svg" alt="微信群" /></a>
-    <a href="https://discord.gg/6s5tn9H4p2"><img src="assets/badge-discord.svg" alt="Discord" /></a>
-    <a href="https://linux.do/t/topic/3086528/1"><img src="assets/badge-linuxdo.svg" alt="LINUX DO Community" /></a>
-  </p>
-
-  <p>
-    <a href="https://hellogithub.com/repository/t8y2/motty" target="_blank"><img src="https://api.hellogithub.com/v1/widgets/recommend.svg?rid=fbc1633f6fa949a5bd4e360f16e2bb68&amp;claim_uid=p0UjnC1TLtyvWSx&amp;theme=neutral" alt="Featured｜HelloGitHub" width="250" height="54" /></a>
-    <a href="https://trendshift.io/repositories/324140?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-324140" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/324140/daily?language=Go" alt="t8y2%2Fmotty | Trendshift" width="250" height="55" /></a>
-    <a href="https://atomgit.com/t8y2/motty" target="_blank" rel="noopener noreferrer"><img src="https://atomgit.com/t8y2/motty/star/new_badge.svg" alt="AtomGit G-Star" width="250" height="54" /></a>
-  </p>
-
-  <p>
     <a href="assets/readme-hero.png"><img src="assets/readme-hero.png" width="900" alt="Motty の実際のセッション：SFTP パネル、デプロイログを追うシェル、そして AI アシスタントの回答" /></a>
   </p>
   <p><sub>実際のセッション：ファイルパネル、デプロイログを追うシェル、同じターミナルを読むアシスタント。</sub></p>
@@ -25,7 +12,7 @@ Motty はデスクトップの SSH クライアントです。ターミナル、
 収まっているので、ファイルのために別のアプリを開く必要も、画面を見るために
 ブラウザのタブを開く必要もありません。
 
-ドキュメントは <https://motty.page/en/docs> にあります（サイトは英語と中国語のみ）。
+ドキュメントは <https://github.com/RebelEcho/ssh/en/docs> にあります（サイトは英語と中国語のみ）。
 このファイルではプロジェクトそのもの、パッケージ、ビルド方法を扱います。
 
 <table>
@@ -100,7 +87,7 @@ Motty はデスクトップの SSH クライアントです。ターミナル、
 ## インストール
 
 お使いのプラットフォーム向けのパッケージを
-[リリースページ](https://github.com/t8y2/motty/releases)からダウンロードしてください：
+[リリースページ](https://github.com/RebelEcho/ssh/releases)からダウンロードしてください：
 
 | プラットフォーム | パッケージ |
 | --- | --- |
@@ -331,7 +318,7 @@ S3 互換のストレージ、GitHub Gist を通じたレコード単位の同�
   X11 を備えた Linux。
 
 ```sh
-git clone https://github.com/t8y2/motty
+git clone https://github.com/RebelEcho/ssh
 git clone https://github.com/vivaui/viva
 cd motty
 go run ./cmd/motty
@@ -411,7 +398,7 @@ Motty は、SSH、認証、SFTP、ターミナルのエミュレーション、�
 | `internal/workbench` | アプリケーションの状態、画面、描画、入力 |
 | `internal/ai` | アシスタント、ツール、リスクのゲート、MCP サーバー |
 | `assets`, `docs`, `tools` | ブランディング、技術的なメモ、開発用のツール |
-| `website` | motty.page に公開される静的なドキュメントサイト — [docs/website.md](docs/website.md) |
+| `website` | このリポジトリ内で管理される静的なドキュメントサイト — [docs/website.md](docs/website.md) |
 
 ## トラブルシューティング
 
@@ -428,11 +415,8 @@ Motty は、データディレクトリの `logs` フォルダーに `motty.log`
 QQ グループ、Tencent Doc にある WeChat グループ、Discord サーバーは、
 いずれも活動中です。
 
-- QQ 群: [1131573299](https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299)
-- 微信群: [Tencent Doc の QR コードをスキャン](https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP)
-- Discord: [discord.gg/6s5tn9H4p2](https://discord.gg/6s5tn9H4p2)
 - バグの報告と機能のリクエスト：
-  [GitHub Issues](https://github.com/t8y2/motty/issues)
+  [GitHub Issues](https://github.com/RebelEcho/ssh/issues)
 - セキュリティの報告：GitHub のプライベートな脆弱性報告
 
 ## コントリビュート
@@ -459,8 +443,8 @@ SSH、プロトコル、製品のロジックはこのリポジトリに置い�
 
 ## コントリビューター
 
-<a href="https://github.com/t8y2/motty/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=t8y2/motty&max=300&columns=15" alt="Contributors" />
+<a href="https://github.com/RebelEcho/ssh/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=RebelEcho/ssh&max=300&columns=15" alt="Contributors" />
 </a>
 
 ## ライセンス

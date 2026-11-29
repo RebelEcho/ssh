@@ -1,6 +1,6 @@
 # AI request status, duration and token usage
 
-Issue: https://github.com/t8y2/motty/issues/440 — claimed by caichangqing1120; bot confirmation received before continuing implementation.
+Issue: https://github.com/RebelEcho/ssh/issues/440 — claimed by caichangqing1120; bot confirmation received before continuing implementation.
 
 Approved scope: the user accepted the waiting-feedback recommendations and requested elapsed time while running, total time after completion and consumed tokens on 2026-11-04.
 

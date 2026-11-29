@@ -1503,8 +1503,9 @@ type ToolsMessages struct {
 	FilesDownloadAskSaved                string
 	FilesDownloadDirectoryUnavailableFmt string
 
-	FilesTransferAutoOpen                               string
-	FilesClearCompleted, FilesClearCompletedDescription string
+	FilesTransferAutoOpen                                   string
+	FilesClearCompleted, FilesClearCompletedDescription     string
+	FilesTransferCompress, FilesTransferCompressDescription string
 
 	FilesPanelGroup                               string
 	FilesDefaultSort, FilesDefaultSortDescription string

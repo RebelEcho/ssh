@@ -16,10 +16,10 @@ export type Locale = 'en' | 'zh';
 export const locales = i18n.languages as readonly Locale[];
 
 export const site = {
-  url: 'https://motty.page',
+  url: 'https://github.com/RebelEcho/ssh',
   name: 'Motty',
-  github: 'https://github.com/t8y2/motty',
-  releases: 'https://github.com/t8y2/motty/releases',
+  github: 'https://github.com/RebelEcho/ssh',
+  releases: 'https://github.com/RebelEcho/ssh/releases',
   /** The R2 mirror of the release packages, see tools/mirror-release.sh. */
   download: 'https://dl.motty.page',
 } as const;

@@ -488,6 +488,7 @@ func (state *State) syncTransfers(view *sftpView) {
 		if !transferActive(snapshot) {
 			state.settleDirectCopy(view, snapshot)
 			state.releaseRemoteCopySource(view, snapshot.ID)
+			state.settleTransferExtract(view, snapshot)
 		}
 	}
 	// The worker bounds its own history independently of the global history.

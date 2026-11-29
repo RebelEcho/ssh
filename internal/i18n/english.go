@@ -2658,6 +2658,8 @@ var englishTools = ToolsMessages{
 	FilesTransferAutoOpen:                "Show transfers automatically",
 	FilesClearCompleted:                  "Clear completed uploads and downloads automatically",
 	FilesClearCompletedDescription:       "Remove records of successful uploads and downloads. Failed and pending tasks are kept.",
+	FilesTransferCompress:                "Pack folder transfers as archives",
+	FilesTransferCompressDescription:     "A folder upload or download travels as one tar.gz and unpacks itself at the other end. Needs tar and gzip on the server; single files are sent as they are.",
 	FilesDirectoryTree:                   "Show the directory tree in dual-pane file transfer by default",
 	FilesPreviewLimit:                    "Preview size limit",
 	FilesPreviewLimitDescription:         "The largest file a document window loads, in MB. Type a number or use the stepper; there is no upper limit. A change applies to files opened afterwards; images are also limited to 16 megapixels.",

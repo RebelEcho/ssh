@@ -1023,6 +1023,7 @@ type State struct {
 	sftpOpenMode        sftpOpenMode
 
 	sftpClearCompleted      bool
+	sftpTransferArchive     bool
 	sftpTransferAutoOpenOff bool
 	// directCopies are the queued server-run copies that can still fall back
 	// to a streamed one, by the destination view and worker transfer id.
@@ -2608,7 +2609,7 @@ func (state *State) click(id gfx.ID, feedback bool) {
 		state.startElevatedTerminal("")
 	case id == hitWindowLocalTerminal || id == hitHostsLocalTerminal:
 		state.openLocalTerminal()
-	case id == hitGitHub:
+	case id == hitGitHub && !communityDisabled:
 		state.openExternal(aboutRepoURL)
 	case id == hitTheme:
 		// The button flips the look that is showing, which is a choice.

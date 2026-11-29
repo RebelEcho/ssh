@@ -2658,6 +2658,8 @@ var traditionalTools = ToolsMessages{
 	FilesTransferAutoOpen:                "傳輸時自動顯示傳輸中心",
 	FilesClearCompleted:                  "上傳和下載完成後自動清除記錄",
 	FilesClearCompletedDescription:       "成功上傳或下載後清除該任務的傳輸記錄。失敗和待處理任務會保留。",
+	FilesTransferCompress:                "資料夾傳輸自動壓縮打包",
+	FilesTransferCompressDescription:     "資料夾上傳或下載先打包成單一 tar.gz 傳輸，抵達後自動解壓。伺服器需要 tar 和 gzip；單一檔案按原樣傳輸。",
 	FilesDirectoryTree:                   "雙欄檔案傳輸預設顯示目錄樹",
 	FilesPreviewLimit:                    "檔案預覽上限",
 	FilesPreviewLimitDescription:         "檔案視窗一次載入記憶體的最大大小（MB）。可直接輸入數字或點按步進器，沒有上限。改動對之後開啟的檔案生效；圖片另受 1600 萬畫素限制。",

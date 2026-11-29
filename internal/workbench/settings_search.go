@@ -353,6 +353,7 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	row(settingsFiles, tools.FilesPanelAutoOpen, "")
 	row(settingsFiles, tools.FilesTransferAutoOpen, "")
 	row(settingsFiles, tools.FilesClearCompleted, tools.FilesClearCompletedDescription)
+	row(settingsFiles, tools.FilesTransferCompress, tools.FilesTransferCompressDescription)
 	row(settingsFiles, tools.FilesFollow, tools.FilesFollowDescription)
 	row(settingsFiles, tools.FilesTerminalFollow, tools.FilesTerminalFollowDescription)
 	row(settingsFiles, tools.FilesFollowSetup, tools.FilesFollowSetupDescription)

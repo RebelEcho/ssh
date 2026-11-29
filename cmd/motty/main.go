@@ -68,10 +68,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "mcp-serve" {
 		os.Exit(runMCPServe(os.Args[2:]))
 	}
-	if len(os.Args) > 1 && os.Args[1] == selfupdate.Command {
+	if !selfUpdateGate && len(os.Args) > 1 && os.Args[1] == selfupdate.Command {
 		os.Exit(runApplyUpdate(os.Args[2:]))
 	}
-	if len(os.Args) > 1 && os.Args[1] == selfupdate.DebCommand {
+	if !selfUpdateGate && len(os.Args) > 1 && os.Args[1] == selfupdate.DebCommand {
 		os.Exit(runInstallDeb(os.Args[2:]))
 	}
 	if os.Getenv("VIVA_HEADLESS") == "" && relaunchWithoutAsyncPreempt() {
@@ -786,10 +786,14 @@ func openWorkbenchWindow(application *app.Application, status *tray, hub *workbe
 }
 
 // updater replaces the program with a newer release, or is nil when there is
-// nowhere to keep downloads.
+// nowhere to keep downloads. A -tags noupdates build wires none: no UI path
+// asks for one, and the apply/install subcommands are not dispatched either.
 func updater() workbench.Updater {
 	if elevatedRun {
 		return nil // a program that replaces itself does so from the user's copy
+	}
+	if selfUpdateGate {
+		return nil
 	}
 	dir := updatesDir(datadir.Current().Dir)
 	if dir == "" {

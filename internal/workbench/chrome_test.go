@@ -166,7 +166,9 @@ func TestChromeHasOnlyTheControlsThatDoSomething(t *testing.T) {
 		hitHosts: true, hitWorkspaces: true, hitKeychain: true, hitProxies: true, hitPortForwarding: true,
 		hitKnownHosts: true, hitSnippets: true, hitNotes: true, hitSettings: true, hitWindowSettings: true, hitWindowLocalTerminal: true, hitTerminalOnlyToggle: true, hitSearch: true, hitConnect: true,
 		hitAddHost: true, hitHostsLocalTerminal: true, hitHostFilterAll: true, hitImportMenu: true, hitTheme: true, hitHome: true, hitNewTab: true,
-		hitGitHub: true,
+	}
+	if !communityDisabled {
+		wanted[hitGitHub] = true
 	}
 	// A development build also declares the component gallery.
 	for _, id := range devOnlyShellHits() {
@@ -191,6 +193,7 @@ func TestChromeHasOnlyTheControlsThatDoSomething(t *testing.T) {
 // The window bar has a GitHub button beside the other icon buttons: it names
 // itself like the rest and opens the project's page in the browser.
 func TestWindowBarGitHubButtonOpensTheRepository(t *testing.T) {
+	skipWithoutCommunityUI(t)
 	state := newTestState(t, testOptions(t))
 	var opened []string
 	state.options.OpenURL = func(url string) error { opened = append(opened, url); return nil }

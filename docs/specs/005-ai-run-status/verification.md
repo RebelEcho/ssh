@@ -2,7 +2,7 @@
 
 Date: 2026-11-04
 
-Issue: https://github.com/t8y2/motty/issues/440
+Issue: https://github.com/RebelEcho/ssh/issues/440
 
 The issue is assigned to `caichangqing1120`; the `/claim` bot confirmed ownership before implementation continued. Implementation and verification used an isolated worktree based on Motty `346b685` and the sibling Viva checkout at `76cd6f8`. The delivery branch is `codex/issue-440-ai-run-status`, targeting `t8y2/motty:main`.
 

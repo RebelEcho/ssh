@@ -25,41 +25,51 @@ type toolbarSpec struct {
 }
 
 // Catalog order is visual left-to-right, including entries which only become
-// available in a particular connection/split/local-files context.
-var toolbarCatalog = [3][]toolbarSpec{
-	toolbarWindow: {
-		{"transfers", hitTransferCenter, iconTransfer}, {"hosts", hitHostsPanel, iconDirectoryTree}, {"assistant", hitAIToggle, iconBot},
-		{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"terminal-only", hitTerminalOnlyToggle, iconSquareTerminal},
-		{"commands", hitCommandPalette, iconSearch},
-		{"theme", hitTheme, iconMoon}, {"github", hitGitHub, iconGitHub},
-		{"app-navigation", hitAppNavigation, iconPanelsTopLeft}, {"settings", hitWindowSettings, iconSettings},
-	},
-	toolbarTerminal: {
-		// Latency is a status readout, not an action: it shares the Settings >
-		// Show latency switch and only its dock position and order are saved here.
-		{"latency", hitToolbarLatency, iconLatency},
-		{"notes", hitNotesPanel, iconNotebook},
-		{"close-pane", hitPaneClose, iconClose}, {"broadcast", hitBroadcast, iconRadio},
-		{"snippets", hitTerminalSnippets, iconSnippets},
-		{"split-horizontal", hitPaneSplitHorizontal, iconColumns2}, {"split-vertical", hitPaneSplitVertical, iconRows2},
-		{"record", hitTerminalRecord, iconRecord}, {"export-recording", hitTerminalRecordingExport, iconFilm},
-		{"save-output", hitTerminalSaveOutput, iconSave},
-		{"encoding", hitTerminalEncoding, iconTerminalEncoding},
-		{"export-log", hitConnExport, iconFileDown}, {"resources", hitRemoteStats, iconGauge},
-		{"files", hitSFTPOpen, iconFolderOpen}, {"screen-mirror", hitADBMirror, iconDesktop}, {"local-proxy", hitLocalProxyOpen, iconLocalProxy},
-		{"file-transfer", hitSFTPDetach, iconSFTPTransfer},
-		{"containers", hitContainerToolsOpen, iconDocker},
-		{"processes", hitProcessToolsOpen, iconProcess},
-		{"remote-logs", hitServerLogs, iconFileClock},
-		{"mux", hitMuxToggle, iconPanelsTopLeft},
-	},
-	toolbarSFTP: {
-		{"upload-file", hitSFTPUpload, iconSFTPUpload}, {"upload-folder", hitSFTPUploadDirectory, iconSFTPUploadDirectory},
-		{"new-file", hitSFTPNewFile, iconSFTPNewFile}, {"new-folder", hitSFTPNewDirectory, iconSFTPNewDirectory}, {"new-link", hitSFTPNewLink, iconLink},
-		{"local-remote", hitSFTPPaneToggle, iconHosts}, {"refresh", hitSFTPRefresh, iconRefresh},
-		{"follow-folder", hitSFTPFollowToggle, iconFollowFolder},
-		{"locate-terminal", hitSFTPLocateTerminal, iconTerminal},
-	},
+// available in a particular connection/split/local-files context. A -tags
+// nocommunity build omits the GitHub link, which opens the upstream project.
+var toolbarCatalog = toolbarCatalogEntries()
+
+func toolbarCatalogEntries() [3][]toolbarSpec {
+	entries := [3][]toolbarSpec{
+		toolbarWindow: {
+			{"transfers", hitTransferCenter, iconTransfer}, {"hosts", hitHostsPanel, iconDirectoryTree}, {"assistant", hitAIToggle, iconBot},
+			{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"terminal-only", hitTerminalOnlyToggle, iconSquareTerminal},
+			{"commands", hitCommandPalette, iconSearch},
+			{"theme", hitTheme, iconMoon}, {"github", hitGitHub, iconGitHub},
+			{"app-navigation", hitAppNavigation, iconPanelsTopLeft}, {"settings", hitWindowSettings, iconSettings},
+		},
+		toolbarTerminal: {
+			// Latency is a status readout, not an action: it shares the Settings >
+			// Show latency switch and only its dock position and order are saved here.
+			{"latency", hitToolbarLatency, iconLatency},
+			{"notes", hitNotesPanel, iconNotebook},
+			{"close-pane", hitPaneClose, iconClose}, {"broadcast", hitBroadcast, iconRadio},
+			{"snippets", hitTerminalSnippets, iconSnippets},
+			{"split-horizontal", hitPaneSplitHorizontal, iconColumns2}, {"split-vertical", hitPaneSplitVertical, iconRows2},
+			{"record", hitTerminalRecord, iconRecord}, {"export-recording", hitTerminalRecordingExport, iconFilm},
+			{"save-output", hitTerminalSaveOutput, iconSave},
+			{"encoding", hitTerminalEncoding, iconTerminalEncoding},
+			{"export-log", hitConnExport, iconFileDown}, {"resources", hitRemoteStats, iconGauge},
+			{"files", hitSFTPOpen, iconFolderOpen}, {"screen-mirror", hitADBMirror, iconDesktop}, {"local-proxy", hitLocalProxyOpen, iconLocalProxy},
+			{"file-transfer", hitSFTPDetach, iconSFTPTransfer},
+			{"containers", hitContainerToolsOpen, iconDocker},
+			{"processes", hitProcessToolsOpen, iconProcess},
+			{"remote-logs", hitServerLogs, iconFileClock},
+			{"mux", hitMuxToggle, iconPanelsTopLeft},
+		},
+		toolbarSFTP: {
+			{"upload-file", hitSFTPUpload, iconSFTPUpload}, {"upload-folder", hitSFTPUploadDirectory, iconSFTPUploadDirectory},
+			{"new-file", hitSFTPNewFile, iconSFTPNewFile}, {"new-folder", hitSFTPNewDirectory, iconSFTPNewDirectory}, {"new-link", hitSFTPNewLink, iconLink},
+			{"local-remote", hitSFTPPaneToggle, iconHosts}, {"refresh", hitSFTPRefresh, iconRefresh},
+			{"follow-folder", hitSFTPFollowToggle, iconFollowFolder},
+			{"locate-terminal", hitSFTPLocateTerminal, iconTerminal},
+		},
+	}
+	if communityDisabled {
+		entries[toolbarWindow] = slices.DeleteFunc(entries[toolbarWindow],
+			func(spec toolbarSpec) bool { return spec.id == hitGitHub })
+	}
+	return entries
 }
 
 // toolbarDefaultEnabled reports the untouched visibility of one entry. The

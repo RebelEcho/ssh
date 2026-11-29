@@ -19,7 +19,13 @@ func TestWindowBarButtonsStayInsideANarrowWindowWithManyTabs(t *testing.T) {
 	state.Paint(&canvas, gfx.Size{Width: width, Height: 520})
 
 	var bounds []gfx.Rect
-	for _, id := range []gfx.ID{hitHome, hitNewTab, hitWindowLocalTerminal, hitCommandPalette, hitTheme, hitGitHub, hitWindowSettings} {
+	// A -tags nocommunity build does not paint the window bar's GitHub link.
+	barButtons := []gfx.ID{hitHome, hitNewTab, hitWindowLocalTerminal, hitCommandPalette, hitTheme}
+	if !communityDisabled {
+		barButtons = append(barButtons, hitGitHub)
+	}
+	barButtons = append(barButtons, hitWindowSettings)
+	for _, id := range barButtons {
 		hit, ok := hitByID(&canvas, id)
 		if !ok {
 			t.Fatalf("button %d is not in the window bar", id)

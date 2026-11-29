@@ -2658,6 +2658,8 @@ var chineseTools = ToolsMessages{
 	FilesTransferAutoOpen:                "传输时自动显示传输中心",
 	FilesClearCompleted:                  "上传和下载完成后自动清除记录",
 	FilesClearCompletedDescription:       "成功上传或下载后清除该任务的传输记录。失败和待处理任务会保留。",
+	FilesTransferCompress:                "文件夹传输自动压缩打包",
+	FilesTransferCompressDescription:     "文件夹上传或下载先打包成单个 tar.gz 传输，到达后自动解压。服务器需要 tar 和 gzip；单个文件按原样传输。",
 	FilesDirectoryTree:                   "双栏文件传输默认显示目录树",
 	FilesPreviewLimit:                    "文件预览上限",
 	FilesPreviewLimitDescription:         "文件窗口一次载入内存的最大大小（MB）。可直接输入数字或点按步进器，没有上限。改动对之后打开的文件生效；图片另受 1600 万像素限制。",

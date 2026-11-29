@@ -2,19 +2,6 @@
   <p><a href="README.md">English</a> | 简体中文 | <a href="README.ja.md">日本語</a></p>
 
   <p>
-    <a href="https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299"><img src="assets/badge-qq.svg" alt="QQ 群 1131573299" /></a>
-    <a href="https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP"><img src="assets/badge-wechat.svg" alt="微信群" /></a>
-    <a href="https://discord.gg/6s5tn9H4p2"><img src="assets/badge-discord.svg" alt="Discord" /></a>
-    <a href="https://linux.do/t/topic/3086528/1"><img src="assets/badge-linuxdo.svg" alt="LINUX DO Community" /></a>
-  </p>
-
-  <p>
-    <a href="https://hellogithub.com/repository/t8y2/motty" target="_blank"><img src="https://api.hellogithub.com/v1/widgets/recommend.svg?rid=fbc1633f6fa949a5bd4e360f16e2bb68&amp;claim_uid=p0UjnC1TLtyvWSx&amp;theme=neutral" alt="Featured｜HelloGitHub" width="250" height="54" /></a>
-    <a href="https://trendshift.io/repositories/324140?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-324140" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/324140/daily?language=Go" alt="t8y2%2Fmotty | Trendshift" width="250" height="55" /></a>
-    <a href="https://atomgit.com/t8y2/motty" target="_blank" rel="noopener noreferrer"><img src="https://atomgit.com/t8y2/motty/star/new_badge.svg" alt="AtomGit G-Star" width="250" height="54" /></a>
-  </p>
-
-  <p>
     <a href="assets/readme-hero.png"><img src="assets/readme-hero.png" width="900" alt="Motty 里的真实会话：SFTP 面板、正在跟随部署日志的 shell，以及 AI 助手的回答" /></a>
   </p>
   <p><sub>一次真实会话：文件面板、跟随部署日志的 shell，以及读着同一个终端的助手。</sub></p>
@@ -23,7 +10,7 @@
 Motty 是一个桌面 SSH 客户端。终端、SFTP 面板、端口转发、远程桌面和 AI 助手
 放在同一个窗口里，一次会话既不用另开文件工具，也不用开浏览器标签页看屏幕。
 
-完整文档在 <https://motty.page/zh/docs>；本文件讲项目本身、安装包和怎么构建。
+完整文档在 <https://github.com/RebelEcho/ssh/zh/docs>；本文件讲项目本身、安装包和怎么构建。
 
 <table>
   <tr>
@@ -93,7 +80,7 @@ RDP 目前做不到什么，发布说明也会写清楚哪些平台在真实硬�
 
 ## 安装
 
-从 [Releases](https://github.com/t8y2/motty/releases) 下载对应平台的包：
+从 [Releases](https://github.com/RebelEcho/ssh/releases) 下载对应平台的包：
 
 | 平台 | 包 |
 | --- | --- |
@@ -292,7 +279,7 @@ WebDAV 下载支持 AList/OpenList 的“302 重定向”策略，最多跟随 5
 - macOS + Metal + Xcode 命令行工具、Windows 10/11，或 Linux + X11。
 
 ```sh
-git clone https://github.com/t8y2/motty
+git clone https://github.com/RebelEcho/ssh
 git clone https://github.com/vivaui/viva
 cd motty
 go run ./cmd/motty
@@ -376,10 +363,7 @@ Motty 会在数据目录的 `logs` 文件夹里保存 `motty.log`，异常退出
 
 QQ 群、腾讯文档里的微信群和 Discord 服务器都已建好。
 
-- QQ 群：[1131573299](https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299)
-- 微信群：[点进腾讯文档扫码](https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP)
-- Discord：[discord.gg/6s5tn9H4p2](https://discord.gg/6s5tn9H4p2)
-- Bug 和功能请求：[GitHub Issues](https://github.com/t8y2/motty/issues)
+- Bug 和功能请求：[GitHub Issues](https://github.com/RebelEcho/ssh/issues)
 - 安全报告：GitHub private vulnerability reporting
 
 ## 贡献
@@ -403,8 +387,8 @@ SSH、协议和产品逻辑留在这个仓库；属于桌面框架的能力请�
 
 ## 贡献者
 
-<a href="https://github.com/t8y2/motty/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=t8y2/motty&max=300&columns=15" alt="贡献者" />
+<a href="https://github.com/RebelEcho/ssh/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=RebelEcho/ssh&max=300&columns=15" alt="贡献者" />
 </a>
 
 ## 许可证
