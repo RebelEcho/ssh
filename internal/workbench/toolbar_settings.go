@@ -36,29 +36,29 @@ func toolbarCatalogEntries() [3][]toolbarSpec {
 			{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"commands", hitCommandPalette, iconSearch},
 			{"theme", hitTheme, iconMoon}, {"github", hitGitHub, iconGitHub}, {"settings", hitWindowSettings, iconSettings},
 		},
-	toolbarTerminal: {
-		// Latency is a status readout, not an action: it shares the Settings >
-		// Show latency switch and only its dock position and order are saved here.
-		{"latency", hitToolbarLatency, iconActivity},
-		{"notes", hitNotesPanel, iconNotebook},
-		{"close-pane", hitPaneClose, iconClose}, {"broadcast", hitBroadcast, iconRadio},
-		{"snippets", hitTerminalSnippets, iconSnippets},
-		{"split-horizontal", hitPaneSplitHorizontal, iconColumns2}, {"split-vertical", hitPaneSplitVertical, iconRows2},
-		{"record", hitTerminalRecord, iconRecord}, {"export-recording", hitTerminalRecordingExport, iconFilm},
-		{"save-output", hitTerminalSaveOutput, iconSave},
-		{"export-log", hitConnExport, iconFileDown}, {"resources", hitRemoteStats, iconGauge},
-		{"files", hitSFTPOpen, iconFolderOpen}, {"local-proxy", hitLocalProxyOpen, iconLocalProxy},
-		{"file-transfer", hitSFTPDetach, iconSFTPTransfer},
-		{"remote-tools", hitProcessToolsOpen, iconProcess},
-		{"remote-logs", hitServerLogs, iconFileClock},
-	},
-	toolbarSFTP: {
-		{"upload-file", hitSFTPUpload, iconSFTPUpload}, {"upload-folder", hitSFTPUploadDirectory, iconSFTPUploadDirectory},
-		{"new-file", hitSFTPNewFile, iconSFTPNewFile}, {"new-folder", hitSFTPNewDirectory, iconSFTPNewDirectory}, {"new-link", hitSFTPNewLink, iconLink},
-		{"local-remote", hitSFTPPaneToggle, iconHosts}, {"refresh", hitSFTPRefresh, iconRefresh},
-		{"follow-folder", hitSFTPFollowToggle, iconFollowFolder},
-		{"locate-terminal", hitSFTPLocateTerminal, iconTerminal},
-	},
+		toolbarTerminal: {
+			// Latency is a status readout, not an action: it shares the Settings >
+			// Show latency switch and only its dock position and order are saved here.
+			{"latency", hitToolbarLatency, iconActivity},
+			{"notes", hitNotesPanel, iconNotebook},
+			{"close-pane", hitPaneClose, iconClose}, {"broadcast", hitBroadcast, iconRadio},
+			{"snippets", hitTerminalSnippets, iconSnippets},
+			{"split-horizontal", hitPaneSplitHorizontal, iconColumns2}, {"split-vertical", hitPaneSplitVertical, iconRows2},
+			{"record", hitTerminalRecord, iconRecord}, {"export-recording", hitTerminalRecordingExport, iconFilm},
+			{"save-output", hitTerminalSaveOutput, iconSave},
+			{"export-log", hitConnExport, iconFileDown}, {"resources", hitRemoteStats, iconGauge},
+			{"files", hitSFTPOpen, iconFolderOpen}, {"local-proxy", hitLocalProxyOpen, iconLocalProxy},
+			{"file-transfer", hitSFTPDetach, iconSFTPTransfer},
+			{"remote-tools", hitProcessToolsOpen, iconProcess},
+			{"remote-logs", hitServerLogs, iconFileClock},
+		},
+		toolbarSFTP: {
+			{"upload-file", hitSFTPUpload, iconSFTPUpload}, {"upload-folder", hitSFTPUploadDirectory, iconSFTPUploadDirectory},
+			{"new-file", hitSFTPNewFile, iconSFTPNewFile}, {"new-folder", hitSFTPNewDirectory, iconSFTPNewDirectory}, {"new-link", hitSFTPNewLink, iconLink},
+			{"local-remote", hitSFTPPaneToggle, iconHosts}, {"refresh", hitSFTPRefresh, iconRefresh},
+			{"follow-folder", hitSFTPFollowToggle, iconFollowFolder},
+			{"locate-terminal", hitSFTPLocateTerminal, iconTerminal},
+		},
 	}
 	if communityDisabled {
 		entries[toolbarWindow] = slices.DeleteFunc(entries[toolbarWindow],
