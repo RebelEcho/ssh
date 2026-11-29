@@ -64,6 +64,15 @@ func TestFeatureGatesHideWhatTheCustomBuildPromises(t *testing.T) {
 		t.Errorf("community link present=%v, want %v", ok, !communityDisabled)
 	}
 
+	// The window bar's GitHub link follows nocommunity too.
+	{
+		var bar gfx.Canvas
+		state.Paint(&bar, gfx.Size{Width: 1400, Height: 900})
+		if _, ok := hitByID(&bar, hitGitHub); ok != !communityDisabled {
+			t.Errorf("window bar GitHub link present=%v, want %v", ok, !communityDisabled)
+		}
+	}
+
 	// The search index must never point at a hidden row.
 	var entries []settingsEntry
 	state.eachSettingsEntry(func(entry settingsEntry) { entries = append(entries, entry) })
