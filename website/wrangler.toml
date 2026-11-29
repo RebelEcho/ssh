@@ -1,4 +1,4 @@
-# Cloudflare Pages project that serves https://motty.page.
+# Cloudflare Pages project that serves https://github.com/RebelEcho/ssh.
 #
 # `pnpm build` writes the static export to out/, and `wrangler pages deploy`
 # uploads that directory. The project name and the output directory live here so

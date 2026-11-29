@@ -134,7 +134,7 @@ export function Landing({ lang }: { lang: string }) {
             {c.footer.copyright} · {c.footer.platforms}
           </p>
           <a
-            href="https://github.com/t8y2/motty/blob/main/LICENSE"
+            href="https://github.com/RebelEcho/ssh/blob/main/LICENSE"
             target="_blank"
             rel="noreferrer"
             className="transition-colors hover:text-fd-foreground"

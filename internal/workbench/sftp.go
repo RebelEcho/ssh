@@ -240,40 +240,48 @@ type sftpView struct {
 	// columnDragging and columnDrag are the divider of this panel the pointer
 	// holds; columnFitPending asks the next paint to fit that divider's left
 	// column to its content after a double click.
-	columnDragging        bool
-	columnDrag            int
-	columnFitPending      bool
-	columnFitDivider      int
-	details               sftpDetails
-	extracting            bool
-	archiveSequence       uint64
-	archiveDirectory      string
-	archiveResults        chan archiveResult
-	editorResults         chan editorResult
-	cancelExtract         context.CancelFunc
-	dialogEntry           sftpclient.Entry
-	dialogEntries         []sftpclient.Entry
-	chmodRecursive        bool
-	deleteMethod          sftpDeleteMethod
-	deleteRemaining       []sftpclient.Entry
-	deleteCompleted       int
-	deleteRemoved         []string // names the results confirmed removed, for the row drop
-	deleteForce           bool
-	deleteTotal           int
-	deleteDone            int
-	deleteRemovedItems    int
-	deleteFailed          int
-	deleteFailedItems     int
-	deleteFirstFailure    string
-	dialogError           string
-	dialogErrorSelection  ui.TextSelectionState // what the user selected of dialogError, to copy it
-	moveAfterRename       bool
-	moveTargetDir         string
-	panelDrag             sftpPanelDrag
-	deferredPanelListings [2]func()
-	transfers             []sftpclient.TransferSnapshot
-	refreshAfterTransfers bool
-	transferTargetDirs    []string
+	columnDragging   bool
+	columnDrag       int
+	columnFitPending bool
+	columnFitDivider int
+	details          sftpDetails
+	extracting       bool
+	archiveSequence  uint64
+	archiveDirectory string
+	archiveResults   chan archiveResult
+	// transferArchiveSeq stamps every stage of the pack-a-folder pipeline, so
+	// a late answer from a superseded stage is dropped; the three channels and
+	// the map are that pipeline's state (see sftp_transfer_archive.go).
+	transferArchiveSeq      uint64
+	transferUploadPacks     chan transferUploadPack
+	transferRemotePacks     chan transferRemotePack
+	transferExtractOutcomes chan transferExtractOutcome
+	transferExtracts        map[uint64]transferExtractPlan
+	editorResults           chan editorResult
+	cancelExtract           context.CancelFunc
+	dialogEntry             sftpclient.Entry
+	dialogEntries           []sftpclient.Entry
+	chmodRecursive          bool
+	deleteMethod            sftpDeleteMethod
+	deleteRemaining         []sftpclient.Entry
+	deleteCompleted         int
+	deleteRemoved           []string // names the results confirmed removed, for the row drop
+	deleteForce             bool
+	deleteTotal             int
+	deleteDone              int
+	deleteRemovedItems      int
+	deleteFailed            int
+	deleteFailedItems       int
+	deleteFirstFailure      string
+	dialogError             string
+	dialogErrorSelection    ui.TextSelectionState // what the user selected of dialogError, to copy it
+	moveAfterRename         bool
+	moveTargetDir           string
+	panelDrag               sftpPanelDrag
+	deferredPanelListings   [2]func()
+	transfers               []sftpclient.TransferSnapshot
+	refreshAfterTransfers   bool
+	transferTargetDirs      []string
 	// remoteCopies names the source of each server-to-server copy this view
 	// owns, so the transfer center can describe both ends.
 	remoteCopies map[uint64]remoteCopyOrigin
@@ -1665,6 +1673,12 @@ func (state *State) startSFTPDownloads(view *sftpView, requests []sftpDownloadRe
 		if request.view == nil || request.view.worker == nil {
 			continue
 		}
+		// A folder download can travel as one archive and unpack here.
+		if state.queueArchiveDownload(request) {
+			queued++
+			refresh[request.view] = true
+			continue
+		}
 		if _, ok := request.view.worker.QueueDownload(path.Join(request.remoteDir, request.entry.Name), request.localPath, request.entry.IsDir(), request.policy); !ok {
 			continue
 		}
@@ -1780,6 +1794,10 @@ func (state *State) queueSFTPUpload(view *sftpView, localPath string, recursive 
 // zero when the worker would not take it.
 func (state *State) queueSFTPUploadTo(view *sftpView, localPath string, recursive bool, remoteDir string) uint64 {
 	name := filepath.Base(filepath.Clean(localPath))
+	// A folder upload can travel as one archive and unpack on the server.
+	if state.queueArchiveUpload(view, localPath, remoteDir, name, recursive) {
+		return 0
+	}
 	remotePath := path.Join(remoteDir, name)
 	id, queued := view.worker.QueueUpload(localPath, remotePath, recursive, sftpclient.ExistingFail)
 	if !queued {
@@ -2883,6 +2901,9 @@ func (state *State) pumpSFTP(session *Session) {
 	view := session.files
 	state.pumpFileConnection(session, view)
 	state.pumpSFTPArchive(session, view)
+	state.pumpTransferUploadPacks(session, view)
+	state.pumpTransferRemotePacks(session, view)
+	state.pumpTransferExtractOutcomes(session, view)
 	state.pumpSFTPEditor(session, view)
 	defer func() {
 		// A list or transfer reply must not unlock the panel while an archive

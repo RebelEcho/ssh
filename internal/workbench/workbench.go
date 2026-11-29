@@ -888,6 +888,7 @@ type State struct {
 	sftpOpenMode       sftpOpenMode
 
 	sftpClearUploads        bool
+	sftpTransferArchive     bool
 	sftpTransferAutoOpenOff bool
 	// filePreviewMB bounds what a document window loads, in megabytes. The Files
 	// settings choose it with a stepper that has no upper bound.
@@ -2273,7 +2274,7 @@ func (state *State) click(id gfx.ID, feedback bool) {
 		state.importSSHConfig()
 	case id == hitLocalTerminal || id == hitWindowLocalTerminal:
 		state.openLocalTerminal()
-	case id == hitGitHub:
+	case id == hitGitHub && !communityDisabled:
 		state.openExternal(aboutRepoURL)
 	case id == hitTheme:
 		// The button flips the look that is showing, which is a choice.

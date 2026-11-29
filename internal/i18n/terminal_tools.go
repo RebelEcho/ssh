@@ -1267,6 +1267,7 @@ type ToolsMessages struct {
 
 	FilesTransferAutoOpen, FilesTransferAutoOpenDescription string
 	FilesClearUploads, FilesClearUploadsDescription         string
+	FilesTransferCompress, FilesTransferCompressDescription string
 
 	FilesPanelGroup  string
 	FilesWindowGroup string

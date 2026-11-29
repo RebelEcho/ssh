@@ -2350,6 +2350,8 @@ var englishTools = ToolsMessages{
 	FilesTransferAutoOpen:            "Show transfers automatically",
 	FilesTransferAutoOpenDescription: "Show the progress card when an upload or download starts. You can always open transfers from the toolbar.",
 	FilesClearUploads:                "Clear completed uploads automatically",
+	FilesTransferCompress:            "Pack folder transfers as archives",
+	FilesTransferCompressDescription: "A folder upload or download travels as one tar.gz and unpacks itself at the other end. Needs tar and gzip on the server; single files are sent as they are.",
 	FilesClearUploadsDescription:     "Remove successful upload records. Failed and pending tasks are kept.",
 	FilesPanelAutoOpenDescription:    "Open the panel in new workspaces and those restored at startup.",
 	FilesDirectoryTree:               "Show the directory tree in dual-pane file transfer by default",

@@ -28,7 +28,7 @@ export function baseOptions(locale: string): BaseLayoutProps {
       title: <Logo />,
       url: `/${lang}`,
     },
-    githubUrl: 'https://github.com/t8y2/motty',
+    githubUrl: 'https://github.com/RebelEcho/ssh',
     links: [
       {
         type: 'main',

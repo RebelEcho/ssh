@@ -25,13 +25,17 @@ type toolbarSpec struct {
 }
 
 // Catalog order is visual left-to-right, including entries which only become
-// available in a particular connection/split/local-files context.
-var toolbarCatalog = [3][]toolbarSpec{
-	toolbarWindow: {
-		{"transfers", hitTransferCenter, iconTransfer}, {"hosts", hitHostsPanel, iconDirectoryTree}, {"assistant", hitAIToggle, iconBot},
-		{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"commands", hitCommandPalette, iconSearch},
-		{"theme", hitTheme, iconMoon}, {"github", hitGitHub, iconGitHub}, {"settings", hitWindowSettings, iconSettings},
-	},
+// available in a particular connection/split/local-files context. A -tags
+// nocommunity build omits the GitHub link, which opens the upstream project.
+var toolbarCatalog = toolbarCatalogEntries()
+
+func toolbarCatalogEntries() [3][]toolbarSpec {
+	entries := [3][]toolbarSpec{
+		toolbarWindow: {
+			{"transfers", hitTransferCenter, iconTransfer}, {"hosts", hitHostsPanel, iconDirectoryTree}, {"assistant", hitAIToggle, iconBot},
+			{"local-terminal", hitWindowLocalTerminal, iconTerminal}, {"commands", hitCommandPalette, iconSearch},
+			{"theme", hitTheme, iconMoon}, {"github", hitGitHub, iconGitHub}, {"settings", hitWindowSettings, iconSettings},
+		},
 	toolbarTerminal: {
 		// Latency is a status readout, not an action: it shares the Settings >
 		// Show latency switch and only its dock position and order are saved here.
@@ -55,6 +59,12 @@ var toolbarCatalog = [3][]toolbarSpec{
 		{"follow-folder", hitSFTPFollowToggle, iconFollowFolder},
 		{"locate-terminal", hitSFTPLocateTerminal, iconTerminal},
 	},
+	}
+	if communityDisabled {
+		entries[toolbarWindow] = slices.DeleteFunc(entries[toolbarWindow],
+			func(spec toolbarSpec) bool { return spec.id == hitGitHub })
+	}
+	return entries
 }
 
 // toolbarDefaultEnabled reports the untouched visibility of one entry. The

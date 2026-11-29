@@ -50,6 +50,7 @@ var (
 	hitSettingsFollowSetup          = tree.ID(sftpHits, "settings-follow-setup")
 	hitSettingsPanelAutoOpen        = tree.ID(sftpHits, "settings-panel-auto-open")
 	hitSettingsClearUploads         = tree.ID(sftpHits, "settings-clear-uploads")
+	hitSettingsTransferArchive      = tree.ID(sftpHits, "settings-transfer-archive")
 	hitSettingsTransferAutoOpen     = tree.ID(sftpHits, "settings-transfer-auto-open")
 	hitSettingsDirectoryTree        = tree.ID(sftpHits, "settings-directory-tree")
 	hitSettingsPanelLeft            = tree.ID(sftpHits, "settings-panel-left")
@@ -409,6 +410,7 @@ func (state *State) paintFilesSettings(page *settingsPage) {
 				func() { state.save() }, nil)
 			page.toggleRow(m.FilesTransferAutoOpen, m.FilesTransferAutoOpenDescription, !state.sftpTransferAutoOpenOff, hitSettingsTransferAutoOpen)
 			page.toggleRow(m.FilesClearUploads, m.FilesClearUploadsDescription, state.sftpClearUploads, hitSettingsClearUploads)
+			page.toggleRow(m.FilesTransferCompress, m.FilesTransferCompressDescription, state.sftpTransferArchive, hitSettingsTransferArchive)
 			page.toggleRow(m.FilesFollow, m.FilesFollowDescription, !state.sftpFollowOff, hitSettingsFollowToggle)
 			page.toggleRow(m.FilesTerminalFollow, m.FilesTerminalFollowDescription, state.sftpTerminalFollow, hitSettingsTerminalFollowToggle)
 			page.actionRow(m.FilesFollowSetup, m.FilesFollowSetupDescription, false,
@@ -486,6 +488,9 @@ func (state *State) clickFilesSettings(id gfx.ID) bool {
 		state.save()
 	case hitSettingsClearUploads:
 		state.sftpClearUploads = !state.sftpClearUploads
+		state.save()
+	case hitSettingsTransferArchive:
+		state.sftpTransferArchive = !state.sftpTransferArchive
 		state.save()
 	case hitSettingsDirectoryTree:
 		state.sftpDirectoryTree = !state.sftpDirectoryTree
@@ -641,6 +646,7 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 	state.sftpPathInput = saved.SFTPPathInput
 	state.sftpPanelAutoOpen = saved.SFTPPanelAutoOpen
 	state.sftpClearUploads = saved.SFTPClearUploads
+	state.sftpTransferArchive = saved.SFTPTransferArchive
 	state.sftpTransferAutoOpenOff = saved.SFTPTransferAutoOpenOff
 	state.sftpDirectoryTree = saved.SFTPDirectoryTree
 	if saved.SFTPPanelWidth >= layoutcore.MinContextWidth && saved.SFTPPanelWidth <= layoutcore.MaxContextWidth {

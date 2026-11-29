@@ -1,6 +1,14 @@
 Motty
 Copyright 2026 Motty contributors
 
+Fork modifications Copyright 2026 RebelEcho. This repository is a modified
+fork of https://github.com/t8y2/motty: build-time feature gates (noupdates,
+nocommunity), the packed folder-transfer pipeline, a cleaned documentation set
+and the packaging workflow. The modified and added files are listed in
+CUSTOM_BUILD_TAGS.md; the modifications are offered under Apache-2.0, the same
+license as the original. The "Motty" name and logo belong to the upstream
+project and are kept only for compatibility, not claimed.
+
 This product includes software developed by the gopher-rdp contributors
 (internal/rdpcore), used under the MIT License. Its license and a list of
 changes are in internal/rdpcore/LICENSE and internal/rdpcore/NOTICE.md.

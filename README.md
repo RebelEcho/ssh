@@ -2,30 +2,24 @@
   <p>English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a></p>
 
   <p>
-    <a href="https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299"><img src="assets/badge-qq.svg" alt="QQ 群 1131573299" /></a>
-    <a href="https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP"><img src="assets/badge-wechat.svg" alt="微信群" /></a>
-    <a href="https://discord.gg/6s5tn9H4p2"><img src="assets/badge-discord.svg" alt="Discord" /></a>
-    <a href="https://linux.do/t/topic/3086528/1"><img src="assets/badge-linuxdo.svg" alt="LINUX DO Community" /></a>
-  </p>
-
-  <p>
-    <a href="https://hellogithub.com/repository/t8y2/motty" target="_blank"><img src="https://api.hellogithub.com/v1/widgets/recommend.svg?rid=fbc1633f6fa949a5bd4e360f16e2bb68&amp;claim_uid=p0UjnC1TLtyvWSx&amp;theme=neutral" alt="Featured｜HelloGitHub" width="250" height="54" /></a>
-    <a href="https://trendshift.io/repositories/324140?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-324140" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/324140/daily?language=Go" alt="t8y2%2Fmotty | Trendshift" width="250" height="55" /></a>
-    <a href="https://atomgit.com/t8y2/motty" target="_blank" rel="noopener noreferrer"><img src="https://atomgit.com/t8y2/motty/star/new_badge.svg" alt="AtomGit G-Star" width="250" height="54" /></a>
-  </p>
-
-  <p>
     <a href="assets/readme-hero.png"><img src="assets/readme-hero.png" width="900" alt="Motty running a real session: the SFTP panel, a shell tailing a log, and the AI assistant's answer" /></a>
   </p>
   <p><sub>A real session: the file panel, a shell following a deploy log, and the assistant reading the same terminal.</sub></p>
 </div>
 
+> **Fork notice:** this repository is a modified fork of
+> [Motty](https://github.com/t8y2/motty). The modifications — build-time feature
+> gates, the archive-transfer pipeline and this documentation sweep — are
+> described in [CUSTOM_BUILD_TAGS.md](CUSTOM_BUILD_TAGS.md) and are licensed
+> under Apache-2.0 like the original. "Motty" and its logo belong to the
+> upstream project and are used here only to keep the fork compatible.
+
 Motty is a desktop SSH client. The terminal, the SFTP panel, port forwards,
 remote desktops and an AI assistant share one window, so a session does not
 need a second app for files or a browser tab for a screen.
 
-The full documentation lives at <https://motty.page/en/docs>; this file covers
-the project, the packages and how to build it.
+The full documentation is in the [docs](docs/) folder of this repository; this
+file covers the project, the packages and how to build it.
 
 <table>
   <tr>
@@ -104,7 +98,7 @@ check is off by default and asks GitHub Releases when you turn it on.
 ## Install
 
 Download the package for your platform from the
-[releases page](https://github.com/t8y2/motty/releases):
+[releases page](https://github.com/RebelEcho/ssh/releases):
 
 | Platform | Packages |
 | --- | --- |
@@ -118,21 +112,8 @@ macOS builds are signed and notarized when the release has the credentials.
 Windows builds are signed when a certificate is configured. Linux packages are
 not signed. AUR and `.AppImage` are not available yet.
 
-Through a package manager:
-
-```sh
-brew install --cask t8y2/tap/motty
-```
-
-If Homebrew asks you to trust the tap first, run `brew trust t8y2/tap` once.
-
-```powershell
-scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
-scoop install t8y2/motty
-```
-
-The cask installs the notarized disk image and is marked as self-updating, so an
-installed copy updates itself. A manually unpacked Windows portable ZIP can
+This fork ships its packages on its own releases page only; the upstream
+package-manager taps do not carry it. A manually unpacked Windows portable ZIP can
 update itself when a signed release is available; it keeps `motty-data` intact.
 Older portable builds need one manual ZIP replacement before this is available.
 Scoop installs the portable copy but manages its version directories: its
@@ -391,7 +372,7 @@ Requirements:
   X11.
 
 ```sh
-git clone https://github.com/t8y2/motty
+git clone https://github.com/RebelEcho/ssh
 git clone https://github.com/vivaui/viva
 cd motty
 go run ./cmd/motty
@@ -472,7 +453,7 @@ capabilities go into Viva rather than being duplicated here.
 | `internal/workbench` | application state, screens, painting and input |
 | `internal/ai` | assistant, tools, risk gate and MCP server |
 | `assets`, `docs`, `tools` | branding, technical notes and development tooling |
-| `website` | static documentation site published to motty.page — [docs/website.md](docs/website.md) |
+| `website` | static documentation site kept in this repository — [docs/website.md](docs/website.md) |
 
 ## Troubleshooting
 
@@ -486,14 +467,10 @@ dumps and the `VIVA_SOFTWARE_RENDERING=1` / `VIVA_ACCESSIBILITY=0` bisection.
 
 ## Community
 
-Questions and bug reports are welcome in any of these places.
-
-- QQ 群: [1131573299](https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299)
-- 微信群: [scan the QR code in the Tencent Doc](https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP)
-- Discord: [discord.gg/6s5tn9H4p2](https://discord.gg/6s5tn9H4p2)
-- Bugs and feature requests:
-  [GitHub Issues](https://github.com/t8y2/motty/issues)
-- Security reports: GitHub private vulnerability reporting
+This fork does not run the upstream community channels. Bugs and feature
+requests for the fork go to its
+[GitHub Issues](https://github.com/RebelEcho/ssh/issues); security reports use GitHub private
+vulnerability reporting.
 
 ## Contributing
 
@@ -519,8 +496,8 @@ belongs to the desktop framework should be proposed in Viva instead.
 
 ## Contributors
 
-<a href="https://github.com/t8y2/motty/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=t8y2/motty&max=300&columns=15" alt="Contributors" />
+<a href="https://github.com/RebelEcho/ssh/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=RebelEcho/ssh&max=300&columns=15" alt="Contributors" />
 </a>
 
 ## License
