@@ -41,6 +41,9 @@ concurrency:
 jobs:
   deploy:
     name: Build and deploy
+    # The Cloudflare project and its secrets belong to upstream. A fork (or a
+    # copy pushed to another owner) must not run a deploy that can only fail.
+    if: github.repository == 't8y2/motty'
     runs-on: ubuntu-latest
     steps:
       # Full history: the site dates a docs page from the last commit that

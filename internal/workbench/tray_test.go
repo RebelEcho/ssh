@@ -124,8 +124,12 @@ func TestTrayMenuListsEverySessionOfEveryWindowGroupingSplitWorkspaces(t *testin
 	if servers == nil || len(servers.Submenu) != 2 || servers.Submenu[0].Title != "Production" || servers.Submenu[1].Title != "Staging" {
 		t.Fatalf("servers group = %+v", servers)
 	}
-	tail := lines[len(lines)-6:]
-	want := []string{"---", "New local terminal", "Show " + buildinfo.ProductName, "Check for Updates…", "---", "Quit " + buildinfo.ProductName}
+	tail := lines[len(lines)-6+updateMenuItemCount():]
+	want := []string{"---", "New local terminal", "Show " + buildinfo.ProductName}
+	if !updatesDisabled {
+		want = append(want, "Check for Updates…")
+	}
+	want = append(want, "---", "Quit "+buildinfo.ProductName)
 	for index := range want {
 		if tail[index] != want[index] {
 			t.Fatalf("footer = %q, want %q", tail, want)
@@ -158,9 +162,13 @@ func TestTrayMenuNamesEveryEntryUniquely(t *testing.T) {
 	walk(fixture.tray.Menu())
 	// Both windows number their sessions from 1, so a session's id carries its
 	// window's number to name it alone. The three saved hosts and their two
-	// groups add their own entries.
-	if len(seen) != 15 {
-		t.Fatalf("named %d entries, want 15: %v", len(seen), seen)
+	// groups add their own entries. The updater item is one more when present.
+	want := 15
+	if updatesDisabled {
+		want = 14
+	}
+	if len(seen) != want {
+		t.Fatalf("named %d entries, want %d: %v", len(seen), want, seen)
 	}
 }
 
@@ -232,7 +240,11 @@ func TestTrayMenuWithoutSavedHostsOrWorkspacesHasNoConnectionSections(t *testing
 	tray := NewTray(nil)
 	tray.Add(state, &fakeTrayWindow{})
 	lines := menuTitles(tray.Menu(), "")
-	want := []string{"No open sessions", "---", "New local terminal", "Show " + buildinfo.ProductName, "Check for Updates…", "---", "Quit " + buildinfo.ProductName}
+	want := []string{"No open sessions", "---", "New local terminal", "Show " + buildinfo.ProductName}
+	if !updatesDisabled {
+		want = append(want, "Check for Updates…")
+	}
+	want = append(want, "---", "Quit "+buildinfo.ProductName)
 	if len(lines) != len(want) {
 		t.Fatalf("menu = %q", lines)
 	}
@@ -424,6 +436,9 @@ func TestChoosingASessionBringsItsWindowToThatSession(t *testing.T) {
 }
 
 func TestChoosingCheckForUpdatesAsksInAVisibleWindowAndOffersTheRelease(t *testing.T) {
+	if updatesDisabled {
+		t.Skip("the tray has no update item in this build")
+	}
 	fixture := newTrayFixture(t)
 	fixture.firstView.hidden, fixture.secondView.hidden = true, true
 	release := update.Release{Version: "99.0.0", URL: "https://example.com/release"}

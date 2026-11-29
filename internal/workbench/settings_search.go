@@ -450,18 +450,24 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	row(settingsAbout, about.Platform, facts.platform)
 	row(settingsAbout, about.Build, facts.buildText(about))
 	row(settingsAbout, about.Runtime, facts.runtime)
-	group(settingsAbout, about.InfoTitle, about.CopyRow, "")
-	group(settingsAbout, about.UpdateTitle, about.UpdateTitle, "")
-	row(settingsAbout, tools.GeneralUpdateSource, tools.GeneralUpdateSourceDescription)
-	row(settingsAbout, tools.GeneralUpdateStartup, tools.GeneralUpdateStartupDescription)
-	row(settingsAbout, tools.GeneralUpdate, tools.GeneralUpdateDescription)
-	row(settingsAbout, about.QQ, about.QQDescription)
-	row(settingsAbout, about.WeChat, about.WeChatDescription)
-	row(settingsAbout, about.Discord, "")
-	row(settingsAbout, about.Issues, "")
-	row(settingsAbout, about.Repo, "")
-	row(settingsAbout, about.Docs, "")
-	row(settingsAbout, about.Viva, "")
+	group(settingsAbout, about.InfoTitle, about.CopyRow, about.CopyDescription)
+	// The search index must list only what the page draws: a hidden row that
+	// stays here would open the category scrolled to a label that is not there.
+	if !updatesDisabled {
+		group(settingsAbout, about.UpdateTitle, about.UpdateTitle, "")
+		row(settingsAbout, tools.GeneralUpdateSource, tools.GeneralUpdateSourceDescription)
+		row(settingsAbout, tools.GeneralUpdateStartup, tools.GeneralUpdateStartupDescription)
+		row(settingsAbout, tools.GeneralUpdate, tools.GeneralUpdateDescription)
+	}
+	if !communityDisabled {
+		row(settingsAbout, about.QQ, about.QQDescription)
+		row(settingsAbout, about.WeChat, about.WeChatDescription)
+		row(settingsAbout, about.Discord, "")
+		row(settingsAbout, about.Issues, "")
+		row(settingsAbout, about.Repo, "")
+		row(settingsAbout, about.Docs, "")
+		row(settingsAbout, about.Viva, "")
+	}
 }
 
 // previewSettingsResult moves the page to a result without leaving the search:

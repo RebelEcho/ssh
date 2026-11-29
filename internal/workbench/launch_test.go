@@ -224,6 +224,7 @@ func waitUpdate(t *testing.T, state *State, done func() bool) {
 }
 
 func TestCheckingForUpdatesOffersTheDownloadOfANewerVersion(t *testing.T) {
+	skipWithoutUpdateUI(t)
 	world, options := newWorld(t)
 	_ = world
 	options.Invalidate = func() {}
@@ -314,6 +315,7 @@ func TestALinkInTheReleaseNotesOpensInTheBrowser(t *testing.T) {
 }
 
 func TestASkippedVersionStaysQuietAtStartupButNotWhenAsked(t *testing.T) {
+	skipWithoutUpdateUI(t)
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	version := "99.0.0"
@@ -356,6 +358,7 @@ func TestASkippedVersionStaysQuietAtStartupButNotWhenAsked(t *testing.T) {
 }
 
 func TestAnAvailableUpdateStaysInTheBarUntilThereIsNone(t *testing.T) {
+	skipWithoutUpdateUI(t)
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	options.CheckUpdate = func(*http.Client) (update.Release, error) {
@@ -411,6 +414,9 @@ func TestCheckingForUpdatesSaysSoWhenCurrentOrFailed(t *testing.T) {
 }
 
 func TestTheAutoCheckIsOnByDefaultRunsAndCanBeTurnedOff(t *testing.T) {
+	// A -tags noupdates build has no automatic check to turn off, so the
+	// upstream assertion about the on-by-default behaviour does not apply.
+	skipWithoutUpdateUI(t)
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	options.CheckUpdate = func(*http.Client) (update.Release, error) {
@@ -441,6 +447,7 @@ func TestTheAutoCheckIsOnByDefaultRunsAndCanBeTurnedOff(t *testing.T) {
 }
 
 func TestTheAutoCheckAsksAgainAfterItsInterval(t *testing.T) {
+	skipWithoutUpdateUI(t)
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	var calls atomic.Int32
@@ -928,6 +935,7 @@ func TestAFailedLinkDoesNotShowItsPassword(t *testing.T) {
 }
 
 func TestUpdateCheckOffersDirectRetryWhenProxyUnavailable(t *testing.T) {
+	skipWithoutUpdateUI(t)
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	var (

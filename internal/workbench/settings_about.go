@@ -306,11 +306,15 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 		})
 		// The update controls change the copy the facts above describe, so they
 		// sit with it rather than among the application's other preferences.
-		page.group(m.About.UpdateTitle, func() {
-			state.paintUpdateRows(page)
-		})
-		page.group(m.About.CommunityTitle, func() {
-			page.tileBox(func() {
+		// A -tags noupdates build shows only the build facts.
+		if !updatesDisabled {
+			page.group(m.About.UpdateTitle, func() {
+				state.paintUpdateRows(page)
+			})
+		}
+		if !communityDisabled {
+			page.group(m.About.CommunityTitle, func() {
+				page.tileBox(func() {
 				page.pair(func() {
 					page.linkCard(hitAboutQQ, aboutQQMark, m.About.QQ, m.About.QQDescription)
 				}, func() {
@@ -322,9 +326,9 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 					page.linkCard(hitAboutIssues, aboutIssuesMark, m.About.Issues, "")
 				})
 			})
-		})
-		page.group(m.About.ProjectTitle, func() {
-			page.tileBox(func() {
+			})
+			page.group(m.About.ProjectTitle, func() {
+				page.tileBox(func() {
 				page.pair(func() {
 					page.linkCard(hitAboutRepo, aboutRepoMark, m.About.Repo, "")
 				}, func() {
@@ -333,8 +337,11 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 				page.pair(func() {
 					page.linkCard(hitAboutViva, aboutVivaMark, m.About.Viva, "")
 				}, func() {})
+				})
 			})
-		})
+		}
+			})
+		}
 	})
 }
 

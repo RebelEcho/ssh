@@ -69,12 +69,24 @@ func TestAboutShowsTheBuildAndOpensTheCommunityLinks(t *testing.T) {
 	}
 	facts := aboutFacts()
 	tools := state.messages.Tools
-	for _, want := range []string{about.Tagline, about.InfoTitle, about.UpdateTitle, tools.GeneralUpdateStartup, tools.GeneralUpdate, about.CommunityTitle, about.ProjectTitle, about.QQ, about.WeChat, about.Discord, about.Viva, facts.platform, facts.runtime} {
+	// The custom tags hide rows from this page; the expected labels and hit ids
+	// follow the same gates so the plain build still checks every control.
+	wantedTexts := []string{about.Tagline, about.InfoTitle, facts.platform, facts.runtime}
+	wantedHits := []gfx.ID{hitAboutCopyInfo}
+	if !updatesDisabled {
+		wantedTexts = append(wantedTexts, about.UpdateTitle, tools.GeneralUpdateStartup, tools.GeneralUpdate)
+		wantedHits = append(wantedHits, hitSettingsUpdateStartToggle, hitSettingsUpdateCheck)
+	}
+	if !communityDisabled {
+		wantedTexts = append(wantedTexts, about.CommunityTitle, about.ProjectTitle, about.QQ, about.WeChat, about.Discord, about.Viva)
+		wantedHits = append(wantedHits, hitAboutQQ, hitAboutWeChat, hitAboutDiscord, hitAboutIssues, hitAboutRepo, hitAboutDocs, hitAboutViva)
+	}
+	for _, want := range wantedTexts {
 		if !contains(texts, want) {
 			t.Errorf("the About page does not paint %q", want)
 		}
 	}
-	for _, id := range []gfx.ID{hitAboutCopyInfo, hitSettingsUpdateStartToggle, hitSettingsUpdateCheck, hitAboutQQ, hitAboutWeChat, hitAboutDiscord, hitAboutIssues, hitAboutRepo, hitAboutDocs, hitAboutViva} {
+	for _, id := range wantedHits {
 		if _, ok := hitByID(&canvas, id); !ok {
 			t.Errorf("the About page does not paint %d", id)
 		}
@@ -103,22 +115,25 @@ func TestAboutShowsTheBuildAndOpensTheCommunityLinks(t *testing.T) {
 		t.Errorf("the copy button says %q on a new visit, want %q", hit.Label, about.CopyAction)
 	}
 
-	for _, link := range []struct {
-		id  gfx.ID
-		url string
-	}{
-		{hitAboutQQ, aboutQQURL},
-		{hitAboutWeChat, aboutWeChatURL},
-		{hitAboutDiscord, aboutDiscordURL},
-		{hitAboutIssues, aboutIssuesURL},
-		{hitAboutRepo, aboutRepoURL},
-		{hitAboutDocs, aboutDocsURL},
-		{hitAboutViva, aboutVivaURL},
-	} {
-		opened = nil
-		state.Click(link.id)
-		if len(opened) != 1 || opened[0] != link.url {
-			t.Errorf("%d opened %v, want %q", link.id, opened, link.url)
+	// The community/project links exist only when the page paints them.
+	if !communityDisabled {
+		for _, link := range []struct {
+			id  gfx.ID
+			url string
+		}{
+			{hitAboutQQ, aboutQQURL},
+			{hitAboutWeChat, aboutWeChatURL},
+			{hitAboutDiscord, aboutDiscordURL},
+			{hitAboutIssues, aboutIssuesURL},
+			{hitAboutRepo, aboutRepoURL},
+			{hitAboutDocs, aboutDocsURL},
+			{hitAboutViva, aboutVivaURL},
+		} {
+			opened = nil
+			state.Click(link.id)
+			if len(opened) != 1 || opened[0] != link.url {
+				t.Errorf("%d opened %v, want %q", link.id, opened, link.url)
+			}
 		}
 	}
 }

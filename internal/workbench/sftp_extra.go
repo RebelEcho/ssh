@@ -728,7 +728,9 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 	if state.defaultEditor == editorCustom && state.customEditorPath == "" {
 		state.defaultEditor = editorNone
 	}
-	state.updateAtStart = saved.UpdateCheck != "off"
+	// A -tags noupdates build never arms the automatic check, even when a saved
+	// state says it is on: the check is what reaches the release feed.
+	state.updateAtStart = !updatesDisabled && saved.UpdateCheck != "off"
 	state.update.source = update.ParseSource(saved.UpdateSource)
 	state.closeAction = closeActionFromString(saved.CloseAction)
 	state.keepWindows = keepWindowsPolicyFromString(saved.KeepWindowsOnExit)

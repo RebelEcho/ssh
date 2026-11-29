@@ -1230,7 +1230,7 @@ func (state *State) Wake() {
 	defer state.syncShortcutCapture()
 	state.offerClipboard()
 	state.runLaunches()
-	if state.updateAtStart && !state.updateStarted {
+	if !updatesDisabled && state.updateAtStart && !state.updateStarted {
 		state.updateStarted = true
 		state.scheduleUpdateCheck(state.update.firstDelay)
 	}
