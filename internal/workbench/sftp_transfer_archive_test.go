@@ -216,7 +216,9 @@ func TestFolderDownloadTravelsAsOneArchiveAndUnpacksLocally(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.mu.Lock()
+	var commands []string
 	fake.runCommand = func(_ context.Context, cmd string, _ int) ([]byte, error) {
+		commands = append(commands, cmd)
 		if !strings.Contains(cmd, "tar -czf") {
 			return nil, nil
 		}
@@ -241,10 +243,18 @@ func TestFolderDownloadTravelsAsOneArchiveAndUnpacksLocally(t *testing.T) {
 	for time.Now().Before(deadline) {
 		state.Wake()
 		if contents, err := os.ReadFile(filepath.Join(destination, "docs", "guide.md")); err == nil && string(contents) == "guide\n" {
-			return
+			// The server's archive must leave the server once it is unpacked.
+			fake.mu.Lock()
+			for _, cmd := range commands {
+				if strings.Contains(cmd, "rm -f -- '/home/test/.motty-transfer.docs.1.tar.gz'") {
+					fake.mu.Unlock()
+					return
+				}
+			}
+			fake.mu.Unlock()
 		}
 	}
-	t.Fatal("the archive was not unpacked locally")
+	t.Fatal("the archive was not unpacked locally or the server archive was not removed")
 }
 
 func mustMakeDownloadSource(t *testing.T) string {

@@ -39,9 +39,12 @@ type transferExtractPlan struct {
 	sessionID uint32
 	remote    bool
 	archive   string // remote path (upload) or local path (download) of the archive
-	directory string // the folder the payload's name lands in, on that side
-	name      string // the payload's base name, for messages and conflict checks
-	tempDir   string // local staging directory to remove when done
+	// remoteArchive is the server side of a download: the archive the server
+	// made, which must leave the server once the copy is unpacked locally.
+	remoteArchive string
+	directory     string // the folder the payload's name lands in, on that side
+	name          string // the payload's base name, for messages and conflict checks
+	tempDir       string // local staging directory to remove when done
 }
 
 // transferUploadPack is the local stage of an upload: the tar.gz of a folder,
@@ -83,6 +86,7 @@ type transferExtractOutcome struct {
 	target    string
 	output    []byte
 	err       error
+	tempDir   string // local staging to remove once the outcome is taken
 }
 
 // archiveTransferEligible reports whether the pipeline can serve this view's
@@ -249,7 +253,7 @@ func (state *State) queuePackedDownload(session *Session, view *sftpView, pack t
 	}
 	view.transferExtracts[id] = transferExtractPlan{
 		sessionID: pack.sessionID, remote: false, archive: localPath,
-		directory: pack.payload, name: pack.name, tempDir: localDir,
+		remoteArchive: pack.archive, directory: pack.payload, name: pack.name, tempDir: localDir,
 	}
 	view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, pack.name)
 	view.errorText = ""
@@ -266,7 +270,7 @@ func (state *State) settleTransferExtract(view *sftpView, snapshot sftpclient.Tr
 		return
 	}
 	delete(view.transferExtracts, snapshot.ID)
-	if plan.tempDir != "" && plan.remote {
+	if plan.remote && plan.tempDir != "" {
 		// The upload has read the local archive; its staging dir can go now.
 		os.RemoveAll(plan.tempDir)
 	}
@@ -278,16 +282,16 @@ func (state *State) settleTransferExtract(view *sftpView, snapshot sftpclient.Tr
 		state.startRemoteTransferExtract(view, plan)
 		return
 	}
+	// The download is complete: the local unpack follows, and the server's
+	// archive is of no further use to anyone.
+	state.removeRemoteArchive(view, plan.remoteArchive)
 	state.startLocalTransferExtract(view, plan)
 }
 
-// abandonTransferExtract removes what a failed or canceled transfer left:
-// the server's archive, and the local staging of a download.
-func (state *State) abandonTransferExtract(view *sftpView, plan transferExtractPlan) {
-	if plan.tempDir != "" && !plan.remote {
-		os.RemoveAll(plan.tempDir)
-	}
-	if !plan.remote || view.worker == nil {
+// removeRemoteArchive deletes a finished download's server archive, without
+// waiting for an answer: the listing will not show it again either way.
+func (state *State) removeRemoteArchive(view *sftpView, archive string) {
+	if archive == "" || view.worker == nil {
 		return
 	}
 	session, ok := state.sftpSession(view)
@@ -298,8 +302,19 @@ func (state *State) abandonTransferExtract(view *sftpView, plan transferExtractP
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		connection.RunCommand(ctx, "rm -f -- "+shellQuote(plan.archive), maxExtractOutput)
+		connection.RunCommand(ctx, "rm -f -- "+shellQuote(archive), maxExtractOutput)
 	}()
+}
+
+// abandonTransferExtract removes what a failed or canceled transfer left:
+// the server's archive of an upload, the local staging of a download, and
+// the download's server-side archive.
+func (state *State) abandonTransferExtract(view *sftpView, plan transferExtractPlan) {
+	if plan.tempDir != "" {
+		os.RemoveAll(plan.tempDir)
+	}
+	state.removeRemoteArchive(view, plan.remoteArchive)
+	state.removeRemoteArchive(view, plan.archive)
 }
 
 // startRemoteTransferExtract unpacks an uploaded archive on the server.
@@ -344,6 +359,7 @@ func (state *State) startLocalTransferExtract(view *sftpView, plan transferExtra
 		results <- transferExtractOutcome{
 			sequence: sequence, sessionID: plan.sessionID, view: view, remote: false,
 			name: plan.name, target: filepath.Join(plan.directory, plan.name), err: err,
+			tempDir: plan.tempDir,
 		}
 		notify()
 	}()
@@ -364,7 +380,13 @@ func (state *State) pumpTransferExtractOutcomes(session *Session, view *sftpView
 
 func (state *State) finishTransferExtract(session *Session, view *sftpView, outcome transferExtractOutcome) {
 	if session == nil || session.ID != outcome.sessionID || outcome.view != view || outcome.sequence != view.transferArchiveSeq {
+		if outcome.tempDir != "" {
+			os.RemoveAll(outcome.tempDir)
+		}
 		return
+	}
+	if outcome.tempDir != "" {
+		os.RemoveAll(outcome.tempDir)
 	}
 	view.status = ""
 	if outcome.err != nil {
