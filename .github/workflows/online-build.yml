@@ -130,16 +130,18 @@ jobs:
             -o "../dist-single"
           cp "../dist-single/"*.zip "../motty-${{ steps.meta.outputs.version }}-windows-${{ matrix.arch }}-exe-only.zip"
 
-      - name: Package macOS app and disk image
+      - name: Package macOS app, zip and disk image
         if: matrix.target == 'darwin'
         shell: bash
         working-directory: motty
         run: |
           mkdir -p ../dist
+          # For darwin, -o is the .app path; the zip and dmg land beside it.
           ../viva-cli package --target darwin --arch "${{ matrix.arch }}" \
             --program "../motty-custom-${{ matrix.name }}" \
-            --format app,dmg --no-sign -o "../dist"
+            --format zip,dmg --no-sign -o "../dist/Motty.app"
           (cd ../dist && for f in *.dmg; do [ -e "$f" ] || continue; mv "$f" "motty-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}-custom.dmg"; done) || true
+          (cd ../dist && for f in motty-*.zip; do [ -e "$f" ] || continue; mv "$f" "motty-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}-custom.zip"; done) || true
 
       - name: Package Linux tar.gz
         if: matrix.target == 'linux'
@@ -156,9 +158,16 @@ jobs:
         shell: bash
         run: |
           mkdir -p packages
-          cp ../motty-*-portable.zip ../motty-*-exe-only.zip ../motty-*-custom.dmg ../motty-*-custom.tar.gz packages/ 2>/dev/null || true
+          # Files land at the workspace root (portablezip, exe-only, viva-cli
+          # build) and in ./dist (viva package for mac/linux).
+          find . -maxdepth 2 -type f \( \
+            -name 'motty-*-portable.zip' -o -name 'motty-*-exe-only.zip' \
+            -o -name 'motty-*-custom.dmg' -o -name 'motty-*-custom.zip' \
+            -o -name 'motty-*-custom.tar.gz' \) \
+            -not -path './packages/*' -exec cp {} packages/ \;
           echo '=== packages ==='
           ls -la packages/
+          test -n "$(ls -A packages/)" || { echo '::error::no packages produced'; exit 1; }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
