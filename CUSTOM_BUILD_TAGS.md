@@ -33,6 +33,20 @@ make check
 `go build(head)` / 所有 race 分片。`head` 目标会把 TAGS 追加到它固有的
 `vivahead,dev` 之后；`dev` 测试目标同理。`TAGS` 为空时所有命令与改动前一致。
 
+## 仓库与在线编译
+
+代码已推送到 **https://github.com/RebelEcho/ssh**（分支 `main`）。
+`.github/workflows/online-build.yml` 在每次 push / PR 上自动编译并验证：
+
+- 三个平台矩阵：Linux amd64 / Windows amd64 / macOS arm64
+- 每个平台按 CI 钉的 `VIVA_REF` 把 Viva checkout 到 `../viva`（与 `go.mod` 的 replace 对应）
+- `gofmt` 检查 → `go vet`（plain + custom）→ 分别构建两种二进制 → 跑门测试 → 上传产物
+
+在线编译结果：https://github.com/RebelEcho/ssh/actions/runs/46210909346（3/3 平台通过）。
+仓库里的 `tests.yml` 是上游全量分片测试套件，也会随 push 触发；其中若干
+workbench 分片会因本机/CI runner 的字体度量与文件系统差异出现个别失败，
+与本 tag 改动无关（plain 构建同样失败，见下）。
+
 ## 门（gate）机制
 
 `internal/workbench/features_*.go` 是四个小文件，每个用 `//go:build` 定义同一个
