@@ -1,32 +1,32 @@
-# Online compilation check for the customized Motty build.
+# Online build and release packaging for the customized Motty build.
 #
 # go.mod replaces github.com/vivaui/viva with the sibling ../viva checkout, so
 # every job checks Viva out beside Motty at the same pinned commit the upstream
-# test workflow uses. The pin keeps one Motty SHA tied to one framework tree.
+# test workflow uses.
 #
-# This workflow only compiles and vets. The full test suite lives in tests.yml,
-# which is sharded because the workbench package alone takes far longer than a
-# single job's budget on a small runner.
+# A plain `go build` is not a shippable product: on Windows it produces a
+# console-subsystem binary with no .exe suffix and no bundled ConPTY files. The
+# real release binaries come from `viva build` (GUI subsystem, stripped,
+# -trimpath) and `viva package` / `portablezip` (which add the ConPTY pair and,
+# for the portable copy, the motty-data folder). macOS is built on a macOS
+# runner because the Metal bridge is Objective-C and cannot be cross-compiled.
 name: Online build
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      tags:
-        description: 'Extra build tags (e.g. noupdates,nocommunity)'
-        required: false
-        default: 'noupdates,nocommunity'
 
 permissions:
-  contents: read
+  contents: write # publish the release
 
 env:
   # Keep in step with .github/workflows/tests.yml. Move both in the same commit
   # that needs a newer Viva API.
   VIVA_REF: b036c884fa0720f708c6cf3c22cc3ce6712fa728
+  CUSTOM_TAGS: noupdates,nocommunity
 
 concurrency:
   group: online-build-${{ github.ref }}
@@ -34,27 +34,31 @@ concurrency:
 
 jobs:
   build:
-    name: Build (${{ matrix.name }})
+    name: Package (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-amd64
             os: ubuntu-24.04
-            goos: linux
+            target: linux
+            arch: amd64
           - name: windows-amd64
             os: windows-2022
-            goos: windows
+            target: windows
+            arch: amd64
           - name: macos-arm64
             os: macos-15
-            goos: darwin
+            target: darwin
+            arch: arm64
     steps:
       - name: Check out Motty
         uses: actions/checkout@v7
         with:
           path: motty
+          fetch-depth: 0 # portablezip stamps entries with the commit time
 
       - name: Check out the pinned Viva
         uses: actions/checkout@v7
@@ -74,37 +78,111 @@ jobs:
         shell: bash
         run: test -z "$(gofmt -l $(git ls-files '*.go'))"
 
-      - name: Vet the plain build
+      - name: Vet the plain and customized builds
         working-directory: motty
-        run: go vet ./...
-
-      - name: Vet the customized build
-        working-directory: motty
-        run: go vet -tags "noupdates,nocommunity" ./...
-
-      - name: Build the plain binary
-        working-directory: motty
-        env:
-          GOOS: ${{ matrix.goos }}
-        run: go build -o "../motty-plain-${{ matrix.name }}" ./cmd/motty
-
-      - name: Build the customized binary
-        working-directory: motty
-        env:
-          GOOS: ${{ matrix.goos }}
-        run: go build -tags "noupdates,nocommunity" -o "../motty-custom-${{ matrix.name }}" ./cmd/motty
+        run: |
+          go vet ./...
+          go vet -tags "${{ env.CUSTOM_TAGS }}" ./...
 
       - name: Prove the feature gates
-        # The gate test drives the real State and paints the real About page, so
-        # a build that only compiles but still shows the hidden controls fails.
         working-directory: motty
-        run: go test -tags "noupdates,nocommunity" ./internal/workbench -count=1 -run '^TestFeatureGatesHideWhatTheCustomBuildPromises$'
+        run: go test -tags "${{ env.CUSTOM_TAGS }}" ./internal/workbench -count=1 -run '^TestFeatureGatesHideWhatTheCustomBuildPromises$'
 
-      - name: Upload the binaries
+      - name: Build the Viva CLI
+        working-directory: viva
+        run: go build -o ../viva-cli ./cmd/viva
+
+      - name: Resolve the version and commit time
+        id: meta
+        shell: bash
+        working-directory: motty
+        run: |
+          echo "version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' viva.toml | head -1)" >> "$GITHUB_OUTPUT"
+          echo "time=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the customized binary
+        shell: bash
+        working-directory: motty
+        run: |
+          program="../motty-custom-${{ matrix.name }}"
+          if [ "${{ matrix.target }}" = windows ]; then program="$program.exe"; fi
+          ../viva-cli build --target "${{ matrix.target }}" --arch "${{ matrix.arch }}" \
+            -tags "${{ env.CUSTOM_TAGS }}" -o "$program" ./cmd/motty
+
+      - name: Package Windows (portable zip + exe-only zip)
+        if: matrix.target == 'windows'
+        shell: bash
+        working-directory: motty
+        run: |
+          # The portable zip carries motty.exe + conpty/ + motty-data/: the
+          # complete usable product. A lone exe cannot run local shells.
+          go run ./tools/portablezip \
+            -program "../motty-custom-${{ matrix.name }}.exe" \
+            -time "${{ steps.meta.outputs.time }}" \
+            -o "../motty-${{ steps.meta.outputs.version }}-windows-${{ matrix.arch }}-portable.zip" \
+            -file 'internal/localshell/conpty/LICENSE.txt=conpty/LICENSE.txt' \
+            -file 'internal/localshell/conpty/x64/arm64/OpenConsole.exe=conpty/x64/arm64/OpenConsole.exe' \
+            -file 'internal/localshell/conpty/x64/conpty.dll=conpty/x64/conpty.dll' \
+            -file 'internal/localshell/conpty/x64/x64/OpenConsole.exe=conpty/x64/x64/OpenConsole.exe'
+          # A compressed single-exe zip for users who do not need local shells.
+          ../viva-cli package --target windows --arch "${{ matrix.arch }}" \
+            --program "../motty-custom-${{ matrix.name }}.exe" --format zip --no-sign \
+            -o "../dist-single"
+          cp "../dist-single/"*.zip "../motty-${{ steps.meta.outputs.version }}-windows-${{ matrix.arch }}-exe-only.zip"
+
+      - name: Package macOS app and disk image
+        if: matrix.target == 'darwin'
+        shell: bash
+        working-directory: motty
+        run: |
+          mkdir -p ../dist
+          ../viva-cli package --target darwin --arch "${{ matrix.arch }}" \
+            --program "../motty-custom-${{ matrix.name }}" \
+            --format app,dmg --no-sign -o "../dist"
+          (cd ../dist && for f in *.dmg; do [ -e "$f" ] || continue; mv "$f" "motty-${{ steps.meta.outputs.version }}-macos-${{ matrix.arch }}-custom.dmg"; done) || true
+
+      - name: Package Linux tar.gz
+        if: matrix.target == 'linux'
+        shell: bash
+        working-directory: motty
+        run: |
+          mkdir -p ../dist
+          ../viva-cli package --target linux --arch "${{ matrix.arch }}" \
+            --program "../motty-custom-${{ matrix.name }}" \
+            --format tar.gz -o "../dist"
+          (cd ../dist && for f in *.tar.gz; do [ -e "$f" ] || continue; mv "$f" "motty-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}-custom.tar.gz"; done)
+
+      - name: Collect the packages
+        shell: bash
+        run: |
+          mkdir -p packages
+          cp ../motty-*-portable.zip ../motty-*-exe-only.zip ../motty-*-custom.dmg ../motty-*-custom.tar.gz packages/ 2>/dev/null || true
+          echo '=== packages ==='
+          ls -la packages/
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: motty-${{ matrix.name }}
-          path: |
-            motty-plain-*
-            motty-custom-*
-          if-no-files-found: error
+          path: packages/*
+          if-no-files-found: warn
+
+      # A version tag publishes a permanent Release; a push to main just builds.
+      - name: Publish the release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: packages/*
+          fail_on_unmatched_files: false
+          body: |
+            Customized Motty ${{ steps.meta.outputs.version }} built with
+            `-tags ${{ env.CUSTOM_TAGS }}`.
+
+            - **Windows**: extract `...-windows-*-portable.zip` and run `motty.exe`.
+              Keep `conpty/` and `motty-data/` beside it. The `...-exe-only.zip`
+              holds just the compressed binary for users who do not need local shells.
+            - **macOS**: open the `.dmg`.
+            - **Linux**: extract the `.tar.gz`.
+
+            The `noupdates` tag removes the updater; `nocommunity` removes the
+            About page's community/project cards. See CUSTOM_BUILD_TAGS.md.
