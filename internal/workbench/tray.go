@@ -262,11 +262,17 @@ func (tray *Tray) Menu() []app.MenuItem {
 	if workspaces := tray.workspaceItems(member); len(workspaces) > 0 && !terminalOnly {
 		items = append(items, app.MenuItem{ID: "workspaces", Title: messages.NavWorkspaces, Submenu: workspaces})
 	}
-	return append(items,
+	items = append(items,
 		app.MenuItem{Separator: true},
 		app.MenuItem{ID: "new-local-terminal", Title: messages.TrayLocalTerminal, OnSelect: tray.openLocalTerminal},
 		app.MenuItem{ID: "show-window", Title: productText(messages.TrayShowWindow), OnSelect: tray.ShowWindow},
-		app.MenuItem{ID: "check-updates", Title: messages.TrayCheckUpdates, OnSelect: tray.checkForUpdates, Disabled: tray.checkingForUpdates()},
+	)
+	// A -tags noupdates build has no way to ask the feed, so the menu item is
+	// not offered instead of being shown disabled.
+	if !updatesDisabled {
+		items = append(items, app.MenuItem{ID: "check-updates", Title: messages.TrayCheckUpdates, OnSelect: tray.checkForUpdates, Disabled: tray.checkingForUpdates()})
+	}
+	return append(items,
 		app.MenuItem{Separator: true},
 		app.MenuItem{ID: "quit", Title: productText(messages.TrayQuit), OnSelect: tray.quit},
 	)

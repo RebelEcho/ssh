@@ -1,3 +1,17 @@
+# TAGS selects a customized feature set for every build, test and vet command:
+#
+#   make TAGS=noupdates,nocommunity check
+#
+# With TAGS empty (the default) every command builds the upstream feature set,
+# so the plain release is byte-for-byte the same behaviour as before. The
+# headless target needs vivahead and dev of its own, so it appends TAGS to that
+# list rather than replacing it. See internal/workbench/features_*.go for the
+# gates the tags flip.
+TAGS ?=
+comma := ,
+GO_TAGS = $(if $(TAGS),-tags "$(TAGS)",)
+HEAD_TAGS = vivahead,dev$(if $(TAGS),$(comma)$(TAGS),)
+
 .PHONY: dev run head gtk check test test-dev race race-workbench race-heavy race-rest audit
 
 RACE_PACKAGES = \
@@ -72,7 +86,7 @@ run:
 # The headless build used to iterate the interface includes the dev-tagged
 # component gallery; the release build does not.
 head:
-	go build -tags vivahead,dev -o /tmp/motty-head ./cmd/motty
+	go build -tags "$(HEAD_TAGS)" -o /tmp/motty-head ./cmd/motty
 
 # Viva's only GTK shell is GTK 3, selected by the upstream tag vivagtk; there
 # is no GTK 1 or 2 backend and the tag carries no version suffix. That shell is
@@ -89,11 +103,11 @@ gtk:
 # the whole suite under them took most of `make check` for little extra signal.
 check:
 	test -z "$$(gofmt -l .)"
-	go vet ./...
+	go vet $(GO_TAGS) ./...
 	$(MAKE) audit
-	go vet -tags dev ./internal/workbench
+	go vet -tags "dev$(if $(TAGS),$(comma)$(TAGS),)" ./internal/workbench
 	$(MAKE) test
-	cd third_party/golang.org/x/crypto && go test ./ssh -count=1
+	cd third_party/golang.org/x/crypto && go test $(GO_TAGS) ./ssh -count=1
 	bash -n tools/dev.sh tools/dev_launch.sh tools/macos_dev_signing.sh \
 		tools/macos_dev_signing_integration_test.sh
 	bash tools/dev_launch_test.sh
@@ -108,14 +122,14 @@ test:
 # buys nothing but build-tag compilation that vet has done.
 test-dev:
 	@test -n '$(DEV_TEST_NAMES)' || { echo "test-dev: no //go:build dev test files found"; exit 2; }
-	go test -tags dev -count=1 -run '$(DEV_TEST_PATTERN)' ./cmd/motty ./internal/workbench
+	go test -tags "dev$(if $(TAGS),$(comma)$(TAGS),)" -count=1 -run '$(DEV_TEST_PATTERN)' ./cmd/motty ./internal/workbench
 
 # The detector is slow and multiplies the memory the tests hold, so one package
 # runs at a time (-p 1). A package added to RACE_PACKAGES joins the "rest" group
 # by itself; only a package that becomes slow enough to need a group of its own
 # is listed above. `make race` runs everything, for whoever needs race evidence.
 race:
-	go test -race -p 1 $(RACE_PACKAGES) -count=1
+	go test $(GO_TAGS) -race -p 1 $(RACE_PACKAGES) -count=1
 
 # One shard of the workbench suite (SHARD of SHARDS, picked by test-name hash):
 # the package is about half of the whole race run and its tests cannot overlap
@@ -124,19 +138,19 @@ race:
 # does not build ran no test and passed.
 race-workbench:
 	@test -n "$(SHARD)" -a -n "$(SHARDS)" || { echo "usage: make race-workbench SHARD=<i> SHARDS=<n>"; exit 2; }
-	@patterns=$$(go run ./tools/testslice -race -n $(SHARDS) -i $(SHARD) -max-pattern 120000 $(RACE_WORKBENCH)) || exit $$?; \
+	@patterns=$$(go run $(GO_TAGS) ./tools/testslice -race -n $(SHARDS) -i $(SHARD) -max-pattern 120000 $(RACE_WORKBENCH)) || exit $$?; \
 	[ -n "$$patterns" ] || exit 0; \
 	printf '%s\n' "$$patterns" | while IFS= read -r pattern; do \
-		go test -race -p 1 -count=1 -timeout 20m $(RACE_WORKBENCH) -run "$$pattern" || exit 1; \
+		go test $(GO_TAGS) -race -p 1 -count=1 -timeout 20m $(RACE_WORKBENCH) -run "$$pattern" || exit 1; \
 	done
 
 race-heavy:
-	go test -race -p 1 -count=1 -timeout 20m $(RACE_HEAVY)
+	go test $(GO_TAGS) -race -p 1 -count=1 -timeout 20m $(RACE_HEAVY)
 
 race-rest:
-	go test -race -p 1 -count=1 -timeout 20m $(RACE_REST)
+	go test $(GO_TAGS) -race -p 1 -count=1 -timeout 20m $(RACE_REST)
 
 # Points at what keeps the app busy when idle or stalls its window thread (see
 # ../viva/tools/appaudit); a line that needs one says why with //appaudit:allow.
 audit:
-	go run github.com/vivaui/viva/tools/appaudit ./cmd/... ./internal/...
+	go run $(GO_TAGS) github.com/vivaui/viva/tools/appaudit ./cmd/... ./internal/...

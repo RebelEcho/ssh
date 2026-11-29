@@ -149,7 +149,7 @@ func (state *State) diagnosticReport() string {
 	// settings above; name it here because it changes what the report contains.
 	report.Fact("ssh debug log", saved.ConnectionDebugLog)
 	report.Fact("files", fmt.Sprintf("parallel=%d keep-times=%q follow=%q", saved.SFTPParallel, saved.SFTPKeepTimes, saved.SFTPFollow))
-	report.Fact("automatic update check", saved.UpdateCheck != "off")
+	report.Fact("automatic update check", !updatesDisabled && saved.UpdateCheck != "off")
 	if saved.OutboundProxy != nil {
 		report.Fact("outbound proxy", saved.OutboundProxy.Kind)
 	}

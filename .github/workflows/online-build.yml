@@ -1,0 +1,110 @@
+# Online compilation check for the customized Motty build.
+#
+# go.mod replaces github.com/vivaui/viva with the sibling ../viva checkout, so
+# every job checks Viva out beside Motty at the same pinned commit the upstream
+# test workflow uses. The pin keeps one Motty SHA tied to one framework tree.
+#
+# This workflow only compiles and vets. The full test suite lives in tests.yml,
+# which is sharded because the workbench package alone takes far longer than a
+# single job's budget on a small runner.
+name: Online build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'Extra build tags (e.g. noupdates,nocommunity)'
+        required: false
+        default: 'noupdates,nocommunity'
+
+permissions:
+  contents: read
+
+env:
+  # Keep in step with .github/workflows/tests.yml. Move both in the same commit
+  # that needs a newer Viva API.
+  VIVA_REF: b036c884fa0720f708c6cf3c22cc3ce6712fa728
+
+concurrency:
+  group: online-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-24.04
+            goos: linux
+          - name: windows-amd64
+            os: windows-2022
+            goos: windows
+          - name: macos-arm64
+            os: macos-15
+            goos: darwin
+    steps:
+      - name: Check out Motty
+        uses: actions/checkout@v7
+        with:
+          path: motty
+
+      - name: Check out the pinned Viva
+        uses: actions/checkout@v7
+        with:
+          repository: vivaui/viva
+          ref: ${{ env.VIVA_REF }}
+          path: viva
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: motty/go.mod
+          cache-dependency-path: motty/go.sum
+
+      - name: Check formatting
+        working-directory: motty
+        shell: bash
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+
+      - name: Vet the plain build
+        working-directory: motty
+        run: go vet ./...
+
+      - name: Vet the customized build
+        working-directory: motty
+        run: go vet -tags "noupdates,nocommunity" ./...
+
+      - name: Build the plain binary
+        working-directory: motty
+        env:
+          GOOS: ${{ matrix.goos }}
+        run: go build -o "../motty-plain-${{ matrix.name }}" ./cmd/motty
+
+      - name: Build the customized binary
+        working-directory: motty
+        env:
+          GOOS: ${{ matrix.goos }}
+        run: go build -tags "noupdates,nocommunity" -o "../motty-custom-${{ matrix.name }}" ./cmd/motty
+
+      - name: Prove the feature gates
+        # The gate test drives the real State and paints the real About page, so
+        # a build that only compiles but still shows the hidden controls fails.
+        working-directory: motty
+        run: go test -tags "noupdates,nocommunity" ./internal/workbench -count=1 -run '^TestFeatureGatesHideWhatTheCustomBuildPromises$'
+
+      - name: Upload the binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: motty-${{ matrix.name }}
+          path: |
+            motty-plain-*
+            motty-custom-*
+          if-no-files-found: error

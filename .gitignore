@@ -2,7 +2,10 @@
 /CLAUDE.md
 /build/
 /motty
+/motty.exe
 /motty-dev*
+/motty-custom*
+/dist/
 /.dev-data/
 /.private/
 /.agents/
