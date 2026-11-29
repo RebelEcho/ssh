@@ -220,6 +220,7 @@ type savedState struct {
 	SFTPLocalDoubleClick      string       `json:"sftp_local_double_click,omitempty"`
 	SFTPPanelAutoOpen         bool         `json:"sftp_panel_auto_open,omitempty"`
 	SFTPClearCompleted        bool         `json:"sftp_clear_uploads,omitempty"`
+	SFTPTransferArchive       bool         `json:"sftp_transfer_archive,omitempty"`
 	SFTPDownloadByHostDate    bool         `json:"sftp_download_by_host_date,omitempty"`
 	SFTPTransferAutoOpenOff   bool         `json:"sftp_transfer_auto_open_off,omitempty"`
 	SFTPPinnedTab             bool         `json:"sftp_pinned_tab,omitempty"`
@@ -856,6 +857,7 @@ func (state *State) snapshot() savedState {
 		SFTPLocalDoubleClick:       state.sftpLocalDoubleClick,
 		SFTPPanelAutoOpen:          state.sftpPanelAutoOpen,
 		SFTPClearCompleted:         state.sftpClearCompleted,
+		SFTPTransferArchive:        state.sftpTransferArchive,
 		SFTPTransferAutoOpenOff:    state.sftpTransferAutoOpenOff,
 		SFTPPinnedTab:              state.sftpPinnedTab,
 		SFTPDirectoryTree:          state.sftpDirectoryTree,

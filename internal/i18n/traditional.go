@@ -2973,6 +2973,8 @@ var traditionalTools = ToolsMessages{
 	FilesTransferAutoOpen:                "傳輸時自動顯示傳輸中心",
 	FilesClearCompleted:                  "上傳和下載完成後自動清除記錄",
 	FilesClearCompletedDescription:       "成功上傳或下載後清除該任務的傳輸記錄。失敗和待處理任務會保留。",
+	FilesTransferCompress:                "資料夾傳輸自動壓縮打包",
+	FilesTransferCompressDescription:     "資料夾上傳或下載先打包成單一 tar.gz 傳輸，抵達後自動解壓。伺服器需要 tar 和 gzip；單一檔案按原樣傳輸。",
 	FilesPinnedTab:                       "預設顯示檔案傳輸分頁",
 	FilesPinnedTabDescription:            "開啟後在頂欄常駐分頁；關閉則僅在開啟檔案傳輸時顯示，獨立視窗彈出或全部關閉後自動隱藏。",
 	FilesDirectoryTree:                   "雙欄檔案傳輸預設顯示目錄樹",

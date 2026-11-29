@@ -5,7 +5,7 @@ exports a **static** site to `website/out`. There is no server side: the search
 index at `/api/search` is one prerendered file.
 
 `.github/workflows/website.yml` builds `website/` and uploads `website/out` to
-the Cloudflare Pages project `motty-page`, which serves <https://motty.page>.
+the Cloudflare Pages project `motty-page`, which serves <https://github.com/RebelEcho/ssh>.
 A push to `main` that touches `website/**` deploys production; a pull request
 only builds.
 
@@ -52,13 +52,13 @@ itself.
    same pages as the apex. That is only acceptable because step 5 redirects
    `www`.
 
-5. **Redirect `www` to the apex**, so the canonical URL is `https://motty.page`:
+5. **Redirect `www` to the apex**, so the canonical URL is `https://github.com/RebelEcho/ssh`:
    *Rules → Redirect Rules → Create rule*.
 
    - When incoming requests match:
      `http.host eq "www.motty.page" and not starts_with(http.request.uri.path, "/.well-known/acme-challenge/")`
    - Type: *Dynamic*, Expression:
-     `concat("https://motty.page", http.request.uri.path)`
+     `concat("https://github.com/RebelEcho/ssh", http.request.uri.path)`
    - Status code: `301`, *Preserve query string* on.
 
    Redirect Rules run before the Pages project, so `www` requests never reach it

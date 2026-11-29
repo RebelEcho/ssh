@@ -1,3 +1,8 @@
+> **Fork note:** the mirror, package-manager and notarization infrastructure
+> this document describes belongs to the upstream project; this fork has none
+> of its secrets and publishes packages with `.github/workflows/online-build.yml`
+> alone. The steps below are kept for reference.
+
 # Releasing Motty
 
 A release is a version tag. The commit the tag points at carries the version bump

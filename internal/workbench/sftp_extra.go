@@ -54,6 +54,7 @@ var (
 	hitSettingsFollowSetup          = tree.ID(sftpHits, "settings-follow-setup")
 	hitSettingsPanelAutoOpen        = tree.ID(sftpHits, "settings-panel-auto-open")
 	hitSettingsClearCompleted       = tree.ID(sftpHits, "settings-clear-completed")
+	hitSettingsTransferArchive      = tree.ID(sftpHits, "settings-transfer-archive")
 	hitSettingsTransferAutoOpen     = tree.ID(sftpHits, "settings-transfer-auto-open")
 	hitSettingsPinnedSFTPTab        = tree.ID(sftpHits, "settings-pinned-sftp-tab")
 	hitSettingsDirectoryTree        = tree.ID(sftpHits, "settings-directory-tree")
@@ -557,6 +558,7 @@ func (state *State) paintFilesSettings(page *settingsPage) {
 		page.group(sec.SettingsSecTransfer, func() {
 			page.toggleRow(m.FilesTransferAutoOpen, "", !state.sftpTransferAutoOpenOff, hitSettingsTransferAutoOpen)
 			page.toggleRow(m.FilesClearCompleted, m.FilesClearCompletedDescription, state.sftpClearCompleted, hitSettingsClearCompleted)
+			page.toggleRow(m.FilesTransferCompress, m.FilesTransferCompressDescription, state.sftpTransferArchive, hitSettingsTransferArchive)
 			settingsChoiceRow(page, m.FilesParallel, "", &state.sftpParallel, settingsParallelChoices[:], state.settingsParallelLabel,
 				func() { state.applySFTPSettings(); state.save() }, nil)
 			page.toggleRow(m.FilesKeepTimes, m.FilesKeepTimesDescription, !state.sftpKeepTimesOff, hitSettingsKeepTimesToggle)
@@ -595,6 +597,8 @@ func (state *State) clickFilesSettings(id gfx.ID) bool {
 	case hitSettingsClearCompleted:
 		state.sftpClearCompleted = !state.sftpClearCompleted
 		state.save()
+	case hitSettingsTransferArchive:
+		state.sftpTransferArchive = !state.sftpTransferArchive
 	case hitSettingsPinnedSFTPTab:
 		state.sftpPinnedTab = !state.sftpPinnedTab
 		state.sftpPinnedTabDismissed = false
@@ -778,6 +782,7 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 	}
 	state.sftpPanelAutoOpen = saved.SFTPPanelAutoOpen
 	state.sftpClearCompleted = saved.SFTPClearCompleted
+	state.sftpTransferArchive = saved.SFTPTransferArchive
 	state.sftpTransferAutoOpenOff = saved.SFTPTransferAutoOpenOff
 	state.sftpPinnedTab = saved.SFTPPinnedTab
 	state.sftpPinnedTabRevealed = false

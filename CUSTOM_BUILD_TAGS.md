@@ -10,7 +10,7 @@
 | tag | 作用 |
 | --- | --- |
 | `noupdates` | 关闭启动自动更新检查；从 About 页移除"更新"组、工具栏更新按钮、托盘"检查更新…"、设置搜索索引里的更新行；诊断报告如实标注关闭 |
-| `nocommunity` | 从 About 页移除"加入交流"和"项目"两组卡片及其设置搜索索引 |
+| `nocommunity` | 从 About 页移除"加入交流"和"项目"两组卡片及其设置搜索索引；从窗口工具栏移除 GitHub 链接按钮；QQ/微信/Discord/GitHub 品牌图标不编译进定制二进制（改为中性 link 图标占位，索引不变） |
 
 ## 构建
 
@@ -120,22 +120,51 @@ workbench 分片会因本机/CI runner 的字体度量与文件系统差异出�
 `tools/releaseprep` 的失败同样与 tag 无关：该测试要求干净 git 工作树，而本快照无
 `.git` 且带未跟踪的 `docs/releases/0.1.7.md`；plain 构建下同样失败（已复核）。
 
-## 尚未做（后续步骤）
+## 后续步骤的落实情况（本轮）
 
-1. **白标与合规**：`viva.toml` 的 `[app].name`/`id`、`tray.go` 的 `productText()` 钩子、
-   LICENSE 第 4 条（修改文件显著声明）与第 6 条（"Motty" 名称/logo 不在授权内）；
-   清理 `website/`、`docs/`、release notes 里指向上游仓库/社区群/官网的链接。
-2. **彻底删除更新入口**：`cmd/motty/main.go` 的 `selfupdate.Command`/`DebCommand`
-   两个特殊子命令分发、`updater()`；以及 `icons/icons.go` 里 QQ/微信/Discord/GitHub
-   商标来源声明与 `paint.go` 图标映射——若最终连图标一起删，声明必须同步改（NOTICE 合规）。
-3. i18n 的 `GeneralUpdate*` / `About.QQ` 等字符串**故意保留**：三语 catalog 各三千多行，
-   `TestEveryLanguageFillsEveryMessage` 强制每字段非空，删字段要动 struct + 3 份 catalog
-   + 重新生成 `traditional.go`，diff 巨大且 rebase 必冲突。UI 不渲染即可。
-4. 第 3 步（传输自动压缩/解压选项）与第 2 步（代码优化）见分析报告，未包含在本骨架内。
+原"尚未做"清单逐条处理，**图标与名称按用户要求保留不动**：
+
+1. **白标与合规**：`viva.toml` 的 `[app].name`/`id` 与应用图标**保留**；
+   LICENSE 第 4 条通过根目录 `NOTICE` 的 fork 修改声明 + README 顶部的
+   Fork notice 落实；README（三语）、`docs/`、`website/` 中指向上游仓库
+   （t8y2/motty）、官网（motty.page）、社区群（QQ/微信/Discord/LinuxDo）、
+   上游包管理器 tap 的链接已改指向本 fork 或删除；`docs/release.md` 加注
+   上游镜像设施不属于本 fork。第 6 条（"Motty"名称/logo 不在授权内）为
+   上游许可条款本身，fork 注明归属、不作主张。
+2. **彻底删除更新入口**：`cmd/motty` 新增 `selfUpdateGate` 门
+   （`updates_gate_on/off.go`），`noupdates` 构建不再分发
+   `apply-update`/`install-deb` 子命令、不装配 `updater()`（返回 nil，
+   更新对话框按 ID 驱动的测试不受影响，它们注入自己的 Updater）。
+   图标声明未删：品牌图标在 plain 构建中仍在使用，`icons/NOTICE` 保持
+   为真；定制构建经 `paint_community_{on,off}.go` 把四个品牌图标映射换成
+   Lucide 的中性 link 图标，品牌 SVG 随之不被引用、不进定制二进制。
+3. i18n 字符串**维持故意保留**（UI 不渲染即可；删字段要动 struct + 三份
+   catalog + 重新生成，rebase 冲突面大、收益为零）。
+4. **传输自动压缩打包/解压已实现**（运行时设置，默认关闭，两种构建都有）：
+   见下节。
+
+## 文件夹传输打包管线（sftp_transfer_archive.go）
+
+设置 → 文件 → "文件夹传输自动压缩打包"（`sftp_transfer_archive`，默认关）：
+
+- **上传**（文件夹、非 Windows 主机）：本地用 Go 标准库打包成单个
+  `tar.gz`（隐藏名 `.motty-transfer.<名>.<序号>.tar.gz`）→ 走普通单文件
+  上传 → 完成后在服务器执行 `tar -xzf` 解包并删除归档（带工具/目标存在
+  检查，复用压缩命令的原子发布与错误前缀）。
+- **下载**（文件夹、非 Windows 主机）：服务器端用原压缩命令产归档 →
+  下载到本地临时目录 → 完成后本地解包到目标目录并删除归档
+  （解包拒绝 `..`/绝对路径逃逸）。
+- 单文件、符号链接、Windows 主机保持原路径；失败/取消会尽力清理两侧
+  的临时归档。注意：一次只跟踪一个管线流（与压缩对话框同单通道设计）；
+  中断的归档传输由 worker 恢复后不再自动解包（已废弃的清理路径）。
+- 每阶段经序号防串台，命令走面板自己的 SSH 连接，30 分钟超时。
 
 ## 新增/修改文件清单
 
 新增：
+- `internal/workbench/sftp_transfer_archive.go`（打包管线）与 `sftp_transfer_archive_test.go`
+- `internal/workbench/paint_community_on.go` / `paint_community_off.go`（品牌图标门）
+- `cmd/motty/updates_gate_on.go` / `updates_gate_off.go`（更新入口门）
 - `internal/workbench/features_updates_on.go`
 - `internal/workbench/features_updates_off.go`
 - `internal/workbench/features_community_on.go`
@@ -146,4 +175,9 @@ workbench 分片会因本机/CI runner 的字体度量与文件系统差异出�
 修改（最小 diff）：
 `Makefile`、`sftp_extra.go`、`connection.go`、`settings_about.go`、
 `settings_search.go`、`toolbar_dock.go`、`tray.go`、`diagnostics.go`、
-`launch_test.go`、`tray_test.go`、`settings_about_test.go`
+`launch_test.go`、`tray_test.go`、`settings_about_test.go`；本轮另改
+`toolbar_settings.go`（工具栏目录门）、`workbench.go`（点击门 + 新设置）、
+`transfer_center.go`（完成钩子）、`sftp.go`（队列钩子/泵/视图字段）、
+`paint.go`（图标映射）、`persist.go`（设置持久化）、`chrome_test.go`、
+`window_bar_layout_test.go`、`cmd/motty/main.go`、i18n 三份 catalog 与
+`terminal_tools.go`、`NOTICE`、`README*.md`、`docs/`、`website/` 链接清理

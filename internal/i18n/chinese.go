@@ -2974,6 +2974,8 @@ var chineseTools = ToolsMessages{
 	FilesTransferAutoOpen:                "传输时自动显示传输中心",
 	FilesClearCompleted:                  "上传和下载完成后自动清除记录",
 	FilesClearCompletedDescription:       "成功上传或下载后清除该任务的传输记录。失败和待处理任务会保留。",
+	FilesTransferCompress:                "文件夹传输自动压缩打包",
+	FilesTransferCompressDescription:     "文件夹上传或下载先打包成单个 tar.gz 传输，到达后自动解压。服务器需要 tar 和 gzip；单个文件按原样传输。",
 	FilesPinnedTab:                       "默认显示文件传输标签",
 	FilesPinnedTabDescription:            "开启后在顶栏常驻标签；关闭则仅在打开文件传输时显示，独立窗口弹出或全部关闭后自动隐藏。",
 	FilesDirectoryTree:                   "双栏文件传输默认显示目录树",

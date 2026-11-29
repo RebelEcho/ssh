@@ -2974,6 +2974,8 @@ var englishTools = ToolsMessages{
 	FilesTransferAutoOpen:                "Show transfers automatically",
 	FilesClearCompleted:                  "Clear completed uploads and downloads automatically",
 	FilesClearCompletedDescription:       "Remove records of successful uploads and downloads. Failed and pending tasks are kept.",
+	FilesTransferCompress:                "Pack folder transfers as archives",
+	FilesTransferCompressDescription:     "A folder upload or download travels as one tar.gz and unpacks itself at the other end. Needs tar and gzip on the server; single files are sent as they are.",
 	FilesPinnedTab:                       "Show file transfer tab by default",
 	FilesPinnedTabDescription:            "Keep the File transfer tab pinned in the top bar; when off, show it only while open in the main window and hide it when detached or empty.",
 	FilesDirectoryTree:                   "Show the directory tree in dual-pane file transfer by default",
