@@ -1,0 +1,135 @@
+# Motty 定制构建标签骨架
+
+在源码快照 `C:\Users\Admin\Desktop\motty-main` 上增加的两个编译期特性开关。
+**默认构建（不带任何 tag）行为完全不变**；只有显式传入 tag 时才裁剪功能。
+所有改动均为"加门 + 加条件"，没有删除/重写上游实现，因此以后 rebase 上游
+代码时冲突面最小。
+
+## 两个 tag
+
+| tag | 作用 |
+| --- | --- |
+| `noupdates` | 关闭启动自动更新检查；从 About 页移除"更新"组、工具栏更新按钮、托盘"检查更新…"、设置搜索索引里的更新行；诊断报告如实标注关闭 |
+| `nocommunity` | 从 About 页移除"加入交流"和"项目"两组卡片及其设置搜索索引 |
+
+## 构建
+
+Viva 以 `replace ../viva` 引用，必须与本仓库同级（CI 钉在 commit
+`b036c884fa0720f708c6cf3c22cc3ce6712fa728`）。Go ≥ 1.26.11。
+
+```bash
+# 定制版：两个特性都裁剪
+make TAGS=noupdates,nocommunity check
+go build -tags 'noupdates,nocommunity' -o motty-custom ./cmd/motty
+
+# 只关更新，保留社区卡片
+make TAGS=noupdates run
+
+# 上游原版（不带 TAGS）
+make check
+```
+
+`Makefile` 把 `TAGS` 透传到 `go vet` / `go test` / `go run(appaudit)` /
+`go build(head)` / 所有 race 分片。`head` 目标会把 TAGS 追加到它固有的
+`vivahead,dev` 之后；`dev` 测试目标同理。`TAGS` 为空时所有命令与改动前一致。
+
+## 门（gate）机制
+
+`internal/workbench/features_*.go` 是四个小文件，每个用 `//go:build` 定义同一个
+编译期常量：
+
+- `features_updates_on.go` / `features_updates_off.go` → `updatesDisabled`
+- `features_community_on.go` / `features_community_off.go` → `communityDisabled`
+
+常量是 `const`，Go 编译器会做死代码消除：被门住的路径在定制构建里不产生
+运行时开销，也不改变函数签名（不需要 stub 函数、不需要重复 200 行更新逻辑）。
+
+调用点（全部是最小 diff 的 `if !gate` 包裹或常量短路）：
+
+| 文件 | 改动 |
+| --- | --- |
+| `sftp_extra.go` | 恢复保存状态时 `updateAtStart = !updatesDisabled && …`，即使旧配置写着"on"也不启用 |
+| `connection.go` | 启动调度块加 `!updatesDisabled` |
+| `settings_about.go` | 用 `!updatesDisabled` 包住更新组，用 `!communityDisabled` 包住社区/项目组 |
+| `settings_search.go` | 搜索索引与页面声明同步裁剪（否则会跳向页面上不存在的锚点） |
+| `toolbar_dock.go` | 工具栏更新按钮不再入列 |
+| `tray.go` | 托盘菜单不再追加 "check-updates" 项 |
+| `launch.go` | 未改：手动触发的底层逻辑 `checkForUpdatesWithClient` 保留（更新对话框/安装测试仍通过 ID 驱动它）。上述 6 个 UI 入口被门住后，定制构建里没有任何路径会主动调用它 |
+| `diagnostics.go` | 诊断报告按 `!updatesDisabled` 如实反映 |
+
+`internal/update` / `internal/selfupdate` / `internal/updatesign` 等底层包**保留**：
+`update.Current` 被 About 页当版本号用，对话框代码与 State 交织，删包连带面大、
+收益小。定制版二进制里留少量死代码，但**没有任何路径会主动访问更新 feed**。
+
+## 测试
+
+- `features_gates_test.go`：新测试，在**两种构建下都跑**，真实驱动 State 并绘制
+  页面，断言"该出现的出现 / 该消失的消失"；纯构建验证门确实生效，而非仅能编译。
+- `features_test_helpers_test.go`：托盘测试用的 `updateMenuItemCount()` 小工具。
+- `launch_test.go` / `tray_test.go` / `settings_about_test.go`：把受影响的断言改成
+  跟随同一个门常量；6 个"断言可见更新控件 / 自动间隔检查"的测试
+  （`TestCheckingForUpdatesOffersTheDownloadOfANewerVersion`、
+  `TestASkippedVersionStaysQuietAtStartupButNotWhenAsked`、
+  `TestAnAvailableUpdateStaysInTheBarUntilThereIsNone`、
+  `TestTheAutoCheckIsOnByDefault…`、`TestTheAutoCheckAsksAgainAfterItsInterval`、
+  `TestUpdateCheckOffersDirectRetryWhenProxyUnavailable`）以及托盘的
+  `TestChoosingCheckForUpdates…` 在定制构建里通过 `skipWithoutUpdateUI(t)`
+  跳过。更新对话框与安装的 ~20 个测试仍照常运行（它们按 ID 驱动，与 UI 是否
+  绘制无关）。上游测试代码主体保留，定制构建不会因子虚乌有的控件而失败。
+
+## 已验证（Windows，Go 1.27.4 + Viva 钉死 commit）
+
+见本任务末尾的实测输出。核心结论：
+
+- `go build ./cmd/motty`（plain）与 `go build -tags noupdates,nocommunity ./cmd/motty`（custom）均通过
+- `go vet -tags … ./...`、`go vet -tags dev,… ./internal/workbench`、headless head 构建均通过
+- 新门测试在**两种构建下都 PASS**（真实绘制页面，证明控件确实被隐藏）
+- 95 个更新/托盘/关于相关测试在 custom 下全部 PASS（6 个 UI 断言测试按设计 Skip）
+- `./...`（除 `tools/releaseprep`）在 custom 下 PASS
+- `gofmt -l` 对所有改动文件为空
+
+**全量 `internal/workbench` 套件在这台 Windows 机器上跑不到干净的全绿**，但与本改动无关：
+
+- **6 个测试**在**隔离运行**下于 plain 与 custom 构建中**逐字同样失败**：
+  `TestAIScrollbarKeyboardAndAccessibleValue`、`TestRemoteToolsManageContainers`、
+  `TestRemoteNativeWindowDoesNotBlockTheWorkbenchAndKeepsItsServer`、
+  `TestRemoteNativeWindowDialogsArePageControls`、
+  `TestLocalListShowsApplicationBundlesWithTheirSystemIcon`（找 `.app` bundle）、
+  `TestLocalSFTPSpecialFileHasNoEditorAction`（本地特殊文件）。它们不引用任何被门控的
+  符号；plain 构建里所有门都折叠成 no-op（`!false && X` ≡ `X`），非测试行为与上游
+  逐字等价，故失败源于本机渲染/字体度量与 POSIX 文件系统假设等环境差异。
+- 即使**单独运行一个**全量套件（无并发、内存 9 GB）仍会
+  `fatal error: out of memory`（Windows `VirtualAlloc ... errno=1455`，提交内存上限），
+  约 692 秒后崩溃。这与上游 CI 的**分片**策略（`make race-workbench` 按测试名 hash
+  切片）一致：整包一次跑完本就不是本机构建支持的方式。
+
+`tools/releaseprep` 的失败同样与 tag 无关：该测试要求干净 git 工作树，而本快照无
+`.git` 且带未跟踪的 `docs/releases/0.1.7.md`；plain 构建下同样失败（已复核）。
+
+## 尚未做（后续步骤）
+
+1. **白标与合规**：`viva.toml` 的 `[app].name`/`id`、`tray.go` 的 `productText()` 钩子、
+   LICENSE 第 4 条（修改文件显著声明）与第 6 条（"Motty" 名称/logo 不在授权内）；
+   清理 `website/`、`docs/`、release notes 里指向上游仓库/社区群/官网的链接。
+2. **彻底删除更新入口**：`cmd/motty/main.go` 的 `selfupdate.Command`/`DebCommand`
+   两个特殊子命令分发、`updater()`；以及 `icons/icons.go` 里 QQ/微信/Discord/GitHub
+   商标来源声明与 `paint.go` 图标映射——若最终连图标一起删，声明必须同步改（NOTICE 合规）。
+3. i18n 的 `GeneralUpdate*` / `About.QQ` 等字符串**故意保留**：三语 catalog 各三千多行，
+   `TestEveryLanguageFillsEveryMessage` 强制每字段非空，删字段要动 struct + 3 份 catalog
+   + 重新生成 `traditional.go`，diff 巨大且 rebase 必冲突。UI 不渲染即可。
+4. 第 3 步（传输自动压缩/解压选项）与第 2 步（代码优化）见分析报告，未包含在本骨架内。
+
+## 新增/修改文件清单
+
+新增：
+- `internal/workbench/features_updates_on.go`
+- `internal/workbench/features_updates_off.go`
+- `internal/workbench/features_community_on.go`
+- `internal/workbench/features_community_off.go`
+- `internal/workbench/features_gates_test.go`
+- `internal/workbench/features_test_helpers_test.go`
+
+修改（最小 diff）：
+`Makefile`、`sftp_extra.go`、`connection.go`、`settings_about.go`、
+`settings_search.go`、`toolbar_dock.go`、`tray.go`、`diagnostics.go`、
+`launch_test.go`、`tray_test.go`、`settings_about_test.go`
