@@ -62,7 +62,7 @@ export function baseOptions(locale: string, options: { starPill?: boolean } = {}
       title: <Logo />,
       url: `/${lang}`,
     },
-    githubUrl: options.starPill ? undefined : 'https://github.com/t8y2/motty',
+    githubUrl: options.starPill ? undefined : 'https://github.com/RebelEcho/ssh',
     links,
   };
 }

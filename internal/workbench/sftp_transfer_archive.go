@@ -188,7 +188,7 @@ func (state *State) queueArchiveDownload(request sftpDownloadRequest) bool {
 	session, _ := state.sftpSession(view)
 	name := request.entry.Name
 	archive := path.Join(request.remoteDir, transferArchiveName(name, view.transferArchiveSeq+1))
-	command := compressCommand(path.Join(request.remoteDir, name), archive)
+	command := compressCommand(request.remoteDir, []string{name}, archive)
 	if command == "" {
 		return false
 	}

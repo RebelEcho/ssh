@@ -8,7 +8,7 @@
 </div>
 
 > **Fork notice:** this repository is a modified fork of
-> [Motty](https://github.com/t8y2/motty). The modifications — build-time feature
+> [Motty](https://github.com/RebelEcho/ssh). The modifications — build-time feature
 > gates, the archive-transfer pipeline and this documentation sweep — are
 > described in [CUSTOM_BUILD_TAGS.md](CUSTOM_BUILD_TAGS.md) and are licensed
 > under Apache-2.0 like the original. "Motty" and its logo belong to the
@@ -118,10 +118,6 @@ Through a package manager:
 brew install --cask motty
 ```
 
-```powershell
-scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
-scoop install t8y2/motty
-```
 
 The cask installs the notarized disk image and is marked as self-updating, so an
 installed copy updates itself. A manually unpacked Windows portable ZIP can

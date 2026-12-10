@@ -122,89 +122,120 @@ type savedState struct {
 	// sessions at launch switches to an existing session in this window. It
 	// is off by default, so a state without this key opens a separate session
 	// each time; the older negated "startup_no_reuse" key is no longer read.
-	StartupReuse             bool                `json:"startup_reuse,omitempty"`
-	TerminalClipboard        string              `json:"terminal_clipboard,omitempty"`
-	TerminalCursorSteady     bool                `json:"terminal_cursor_steady,omitempty"`
-	TerminalCursorThickness  string              `json:"terminal_cursor_thickness,omitempty"`
-	TerminalCopyOnSelect     bool                `json:"terminal_copy_on_select,omitempty"`
-	TerminalWordSeparators   string              `json:"terminal_word_separators,omitempty"`
-	TerminalRightClickPaste  bool                `json:"terminal_right_click_paste,omitempty"`
-	TabTitleMode             tabTitleMode        `json:"tab_title_mode,omitempty"`
-	TerminalTabTitle         bool                `json:"terminal_tab_title,omitempty"`
-	TerminalShowLatency      bool                `json:"terminal_show_latency,omitempty"`
-	TerminalToolbarPosition  string              `json:"terminal_toolbar_position,omitempty"`
-	ToastPlacement           string              `json:"toast_position,omitempty"`
-	TerminalToolbarSize      string              `json:"terminal_toolbar_size,omitempty"`
-	TerminalBellOff          bool                `json:"terminal_bell_off,omitempty"`
-	TerminalPasteConfirmOff  bool                `json:"terminal_paste_confirm_off,omitempty"`
-	TerminalInputClickOff    bool                `json:"terminal_input_click_off,omitempty"`
-	TerminalLinkPlainClick   bool                `json:"terminal_link_plain_click,omitempty"`
-	AIPanelWidth             float32             `json:"ai_panel_width,omitempty"`
-	AIComposerHeight         float32             `json:"ai_composer_height,omitempty"`
-	MonitorPanelWidth        float32             `json:"monitor_panel_width,omitempty"`
-	WindowX                  int                 `json:"window_x,omitempty"`
-	WindowY                  int                 `json:"window_y,omitempty"`
-	WindowWidth              int                 `json:"window_width,omitempty"`
-	WindowHeight             int                 `json:"window_height,omitempty"`
-	WindowMaximized          bool                `json:"window_maximized,omitempty"`
-	TerminalScheme           string              `json:"terminal_scheme,omitempty"` // read only: before the scheme was kept per look
-	TerminalSchemeDark       string              `json:"terminal_scheme_dark,omitempty"`
-	TerminalSchemeLight      string              `json:"terminal_scheme_light,omitempty"`
-	AppearanceFollowTerminal bool                `json:"appearance_follow_terminal,omitempty"`
-	TerminalPadding          string              `json:"terminal_padding,omitempty"`
-	TerminalGutter           string              `json:"terminal_gutter,omitempty"`
-	TerminalIntense          string              `json:"terminal_intense,omitempty"`
-	TerminalLineHeight       string              `json:"terminal_line_height,omitempty"`
-	TerminalScrollbarSize    string              `json:"terminal_scrollbar_size,omitempty"`
-	TerminalNotifications    string              `json:"terminal_notifications,omitempty"`
-	TerminalPasteImage       string              `json:"terminal_paste_image,omitempty"`
-	TerminalPasswordHint     string              `json:"terminal_password_hint,omitempty"`
-	TerminalCloseConfirm     string              `json:"terminal_close_confirm,omitempty"`
-	CloseWindowConfirm       string              `json:"close_window_confirm,omitempty"`
-	SFTPParallel             int                 `json:"sftp_parallel,omitempty"`
-	SFTPKeepTimes            string              `json:"sftp_keep_times,omitempty"`
-	SFTPFollow               string              `json:"sftp_follow,omitempty"`
-	SFTPTerminalFollow       bool                `json:"sftp_terminal_follow,omitempty"`
-	SFTPPathInput            bool                `json:"sftp_path_input,omitempty"`
-	SFTPPanelAutoOpen        bool                `json:"sftp_panel_auto_open,omitempty"`
-	SFTPClearUploads         bool                `json:"sftp_clear_uploads,omitempty"`
-	SFTPTransferArchive      bool                `json:"sftp_transfer_archive,omitempty"`
-	SFTPTransferAutoOpenOff  bool                `json:"sftp_transfer_auto_open_off,omitempty"`
-	SFTPDirectoryTree        bool                `json:"sftp_directory_tree,omitempty"`
-	SFTPPanelSide            string              `json:"sftp_panel_side,omitempty"`
-	SFTPPanelWidth           float32             `json:"sftp_panel_width,omitempty"`
-	SFTPWindowOrder          string              `json:"sftp_window_order,omitempty"`
-	SFTPOpenMode             string              `json:"sftp_open_mode,omitempty"`
-	FilePreviewMB            int                 `json:"file_preview_mb,omitempty"`
-	SFTPColumns              string              `json:"sftp_columns,omitempty"`
-	SFTPDownloadDirectory    string              `json:"sftp_download_directory,omitempty"`
-	SFTPTransferFilter       int                 `json:"sftp_transfer_filter,omitempty"`
-	DefaultEditor            string              `json:"default_editor,omitempty"` // this computer's editor for remote folders
-	CustomEditorPath         string              `json:"custom_editor_path,omitempty"`
-	Toolbars                 *savedToolbars      `json:"toolbars,omitempty"`
-	UpdateCheck              string              `json:"update_check,omitempty"`
-	UpdateSource             string              `json:"update_source,omitempty"`
-	CloseAction              string              `json:"close_action,omitempty"`
-	KeepWindowsOnExit        string              `json:"keep_windows_on_exit,omitempty"`
-	RelaunchAction           string              `json:"relaunch_action,omitempty"`
-	TrayHintShown            bool                `json:"tray_hint_shown,omitempty"`
-	TrayIconOff              bool                `json:"tray_icon_off,omitempty"`
-	UpdateSkipped            string              `json:"update_skipped,omitempty"`
-	SFTPBookmarks            []savedBookmark     `json:"sftp_bookmarks,omitempty"`
-	SFTPLocalBookmarks       []string            `json:"sftp_local_bookmarks,omitempty"`
-	OutboundProxy            *savedOutboundProxy `json:"outbound_proxy,omitempty"`
-	SSHBrowser               string              `json:"ssh_browser,omitempty"` // which Chromium-family browser the SSH tab opens
-	HighlightBuiltin         string              `json:"highlight_builtin,omitempty"`
-	Highlights               []savedHighlight    `json:"highlights,omitempty"`
-	Snippets                 []savedSnippet      `json:"snippets,omitempty"`
-	SnippetGroups            []savedSnippetGroup `json:"snippet_groups,omitempty"`
-	SnippetShortcuts         []savedSnippetKey   `json:"snippet_shortcuts,omitempty"`
-	Autofill                 []savedAutofill     `json:"autofill_rules,omitempty"`
-	Credentials              []savedCredential   `json:"credentials,omitempty"`
-	ProxyProfiles            []savedProxyProfile `json:"proxy_profiles,omitempty"`
-	CommandHistory           bool                `json:"command_history,omitempty"`
-	CommandSuggestOff        bool                `json:"command_suggest_off,omitempty"`
-	CommandAcceptHintOff     bool                `json:"command_accept_hint_off,omitempty"`
+	StartupReuse              bool         `json:"startup_reuse,omitempty"`
+	TerminalClipboard         string       `json:"terminal_clipboard,omitempty"`
+	TerminalCursorSteady      bool         `json:"terminal_cursor_steady,omitempty"`
+	TerminalCursorThickness   string       `json:"terminal_cursor_thickness,omitempty"`
+	TerminalCopyOnSelect      bool         `json:"terminal_copy_on_select,omitempty"`
+	TerminalShortcutPriority  bool         `json:"terminal_shortcut_priority,omitempty"`
+	DesktopCommandCtrlOff     bool         `json:"desktop_command_ctrl_off,omitempty"`
+	TerminalWordSeparators    string       `json:"terminal_word_separators,omitempty"`
+	TerminalRightClickPaste   bool         `json:"terminal_right_click_paste,omitempty"`
+	TabTitleMode              tabTitleMode `json:"tab_title_mode,omitempty"`
+	TerminalTabTitle          bool         `json:"terminal_tab_title,omitempty"`
+	TerminalShowLatency       bool         `json:"terminal_show_latency,omitempty"`
+	TerminalToolbarPosition   string       `json:"terminal_toolbar_position,omitempty"`
+	ToastPlacement            string       `json:"toast_position,omitempty"`
+	TerminalToolbarSize       string       `json:"terminal_toolbar_size,omitempty"`
+	TerminalBellOff           bool         `json:"terminal_bell_off,omitempty"`
+	TerminalLigaturesOff      bool         `json:"terminal_ligatures_off,omitempty"`
+	TerminalPasteConfirmOff   bool         `json:"terminal_paste_confirm_off,omitempty"`
+	TerminalPasteLineDelayMS  int          `json:"terminal_paste_line_delay_ms,omitempty"`
+	TerminalInputClickOff     bool         `json:"terminal_input_click_off,omitempty"`
+	TerminalLinkPlainClick    bool         `json:"terminal_link_plain_click,omitempty"`
+	AIPanelWidth              float32      `json:"ai_panel_width,omitempty"`
+	AIComposerHeight          float32      `json:"ai_composer_height,omitempty"`
+	MonitorPanelWidth         float32      `json:"monitor_panel_width,omitempty"`
+	WindowX                   int          `json:"window_x,omitempty"`
+	WindowY                   int          `json:"window_y,omitempty"`
+	WindowWidth               int          `json:"window_width,omitempty"`
+	WindowHeight              int          `json:"window_height,omitempty"`
+	WindowMaximized           bool         `json:"window_maximized,omitempty"`
+	TerminalScheme            string       `json:"terminal_scheme,omitempty"` // read only: before the scheme was kept per look
+	TerminalSchemeDark        string       `json:"terminal_scheme_dark,omitempty"`
+	TerminalSchemeLight       string       `json:"terminal_scheme_light,omitempty"`
+	AppearanceFollowTerminal  bool         `json:"appearance_follow_terminal,omitempty"`
+	AnimationsOff             bool         `json:"animations_off,omitempty"`
+	TerminalPadding           string       `json:"terminal_padding,omitempty"`
+	TerminalBottomRows        int          `json:"linux_ssh_bottom_rows,omitempty"` // Keep the original settings key for existing profiles.
+	TerminalGutter            string       `json:"terminal_gutter,omitempty"`
+	OutputLogTimestamp        string       `json:"output_log_timestamp,omitempty"`
+	TerminalIntense           string       `json:"terminal_intense,omitempty"`
+	TerminalLineHeight        string       `json:"terminal_line_height,omitempty"` // read only: written before the slider
+	TerminalLineHeightPercent int          `json:"terminal_line_height_percent,omitempty"`
+	TerminalScrollbarSize     string       `json:"terminal_scrollbar_size,omitempty"`
+	TerminalNotifications     string       `json:"terminal_notifications,omitempty"`
+	TerminalPasteImage        string       `json:"terminal_paste_image,omitempty"`
+	ContainerPreferBash       bool         `json:"container_prefer_bash,omitempty"` // legacy: read only for migration
+	ContainerShellMode        string       `json:"container_shell_mode,omitempty"`
+	ContainerShellCommand     string       `json:"container_shell_command,omitempty"`
+	TerminalPasswordHint      string       `json:"terminal_password_hint,omitempty"`
+	TerminalCloseConfirm      string       `json:"terminal_close_confirm,omitempty"`
+	CloseWindowConfirm        string       `json:"close_window_confirm,omitempty"`
+	SFTPParallel              int          `json:"sftp_parallel,omitempty"`
+	SFTPKeepTimes             string       `json:"sftp_keep_times,omitempty"`
+	SFTPFollow                string       `json:"sftp_follow,omitempty"`
+	SFTPTerminalFollow        bool         `json:"sftp_terminal_follow,omitempty"`
+	SFTPPathInput             bool         `json:"sftp_path_input,omitempty"`
+	SFTPPanelAutoOpen         bool         `json:"sftp_panel_auto_open,omitempty"`
+	SFTPClearCompleted        bool         `json:"sftp_clear_uploads,omitempty"`
+	SFTPTransferArchive       bool         `json:"sftp_transfer_archive,omitempty"`
+	SFTPDownloadByHostDate    bool         `json:"sftp_download_by_host_date,omitempty"`
+	SFTPTransferAutoOpenOff   bool         `json:"sftp_transfer_auto_open_off,omitempty"`
+	SFTPDirectoryTree         bool         `json:"sftp_directory_tree,omitempty"`
+	SFTPRenameOnClick         bool         `json:"sftp_rename_on_click,omitempty"`
+	SFTPHiddenOff             bool         `json:"sftp_hidden_off,omitempty"`
+	SFTPLocalShowHidden       bool         `json:"sftp_local_show_hidden,omitempty"`
+	// SFTPPanelSide is where a file of before the panels followed their tools
+	// docked the files panel; it is read once, to put the files tools there.
+	SFTPPanelSide string `json:"sftp_panel_side,omitempty"`
+	// PanelDocks is the edge each side panel is docked to (ADR 0036). Its
+	// presence, even empty, marks a file written by a build whose panels have
+	// edges of their own; a file without it is migrated once (migratePanelDocks).
+	PanelDocks            *savedPanelDocks    `json:"panel_docks,omitempty"`
+	SFTPPanelWidth        float32             `json:"sftp_panel_width,omitempty"`
+	SFTPDefaultSort       int                 `json:"sftp_default_sort,omitempty"`
+	SFTPWindowOrder       string              `json:"sftp_window_order,omitempty"`
+	SFTPOpenMode          string              `json:"sftp_open_mode,omitempty"`
+	FilePreviewMB         int                 `json:"file_preview_mb,omitempty"`
+	SFTPColumns           string              `json:"sftp_columns,omitempty"`
+	SFTPDownloadDirectory string              `json:"sftp_download_directory,omitempty"`
+	TerminalReceiveQuiet  bool                `json:"terminal_receive_quiet,omitempty"` // terminal receives skip the offer dialog
+	SZOverwrite           bool                `json:"sz_overwrite,omitempty"`
+	SFTPTransferFilter    int                 `json:"sftp_transfer_filter,omitempty"`
+	DefaultEditor         string              `json:"default_editor,omitempty"` // this computer's editor for remote folders
+	CustomEditorPath      string              `json:"custom_editor_path,omitempty"`
+	Toolbars              *savedToolbars      `json:"toolbars,omitempty"`
+	UpdateCheck           string              `json:"update_check,omitempty"`
+	UpdateSource          string              `json:"update_source,omitempty"`
+	CloseAction           string              `json:"close_action,omitempty"`
+	KeepWindowsOnExit     string              `json:"keep_windows_on_exit,omitempty"`
+	RelaunchAction        string              `json:"relaunch_action,omitempty"`
+	TrayHintShown         bool                `json:"tray_hint_shown,omitempty"`
+	TrayIconOff           bool                `json:"tray_icon_off,omitempty"`
+	JMSHandlerPrevious    string              `json:"jms_handler_previous,omitempty"` // the handler jms:// had before Motty claimed it
+	UpdateSkipped         string              `json:"update_skipped,omitempty"`
+	SFTPBookmarks         []savedBookmark     `json:"sftp_bookmarks,omitempty"`
+	SFTPLocalBookmarks    []string            `json:"sftp_local_bookmarks,omitempty"`
+	OutboundProxy         *savedOutboundProxy `json:"outbound_proxy,omitempty"`
+	SSHBrowser            string              `json:"ssh_browser,omitempty"` // which Chromium-family browser the SSH tab opens
+	// HighlightBuiltin is read from a file of before the presets were listed,
+	// whose "off" turned all of them off at once; it is no longer written.
+	HighlightBuiltin     string              `json:"highlight_builtin,omitempty"`
+	HighlightOff         bool                `json:"highlight_off,omitempty"`
+	Highlights           []savedHighlight    `json:"highlights,omitempty"`
+	Snippets             []savedSnippet      `json:"snippets,omitempty"`
+	SnippetGroups        []savedSnippetGroup `json:"snippet_groups,omitempty"`
+	SnippetShortcuts     []savedSnippetKey   `json:"snippet_shortcuts,omitempty"`
+	Autofill             []savedAutofill     `json:"autofill_rules,omitempty"`
+	Credentials          []savedCredential   `json:"credentials,omitempty"`
+	ProxyProfiles        []savedProxyProfile `json:"proxy_profiles,omitempty"`
+	CommandHistory       bool                `json:"command_history,omitempty"`
+	CommandSuggestOff    bool                `json:"command_suggest_off,omitempty"`
+	CommandAcceptHintOff bool                `json:"command_accept_hint_off,omitempty"`
+	CommandTabCycle      bool                `json:"command_tab_cycle,omitempty"`
+	// A shared profile can only use the command reviewed on this device.
+	ProxyCommandApprovals map[string]string `json:"proxy_command_approvals,omitempty"`
 	// CommandCompletionMode is the completion mode as one value: "off", "list"
 	// (automatic) or "inline". It is absent in a file written before the modes
 	// were named; the two booleans are then read instead.

@@ -451,7 +451,7 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	row(settingsAbout, about.Platform, facts.platform)
 	row(settingsAbout, about.Build, facts.buildText(about))
 	row(settingsAbout, about.Runtime, facts.runtime)
-	group(settingsAbout, about.InfoTitle, about.CopyRow, about.CopyDescription)
+	group(settingsAbout, about.InfoTitle, about.CopyRow, "")
 	// The search index must list only what the page draws: a hidden row that
 	// stays here would open the category scrolled to a label that is not there.
 	if !updatesDisabled {

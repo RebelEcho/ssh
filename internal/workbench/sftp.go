@@ -257,6 +257,7 @@ type sftpView struct {
 	columnFitDivider int
 	details          sftpDetails
 	extracting       bool
+	compression      *sftpCompression
 	archiveSequence  uint64
 	archiveDirectory string
 	archiveResults   chan archiveResult
@@ -273,6 +274,8 @@ type sftpView struct {
 	dialogEntry             sftpclient.Entry
 	dialogEntries           []sftpclient.Entry
 	chmodRecursive          bool
+	extractIntoCurrent      bool
+	compressFormat          string // the choice control mirrors the archive name
 	deleteMethod            sftpDeleteMethod
 	deleteRemaining         []sftpclient.Entry
 	deleteCompleted         int
@@ -284,9 +287,14 @@ type sftpView struct {
 	deleteFailed            int
 	deleteFailedItems       int
 	deleteFirstFailure      string
+	deleteDir               string             // the folder a remote deletion's entries were chosen in
+	deleteStatus            string             // which of them it is deleting; the panel stays free meanwhile
+	deleteCanceled          bool               // the user canceled the deletion: no further entry is queued
+	settleAfterDelete       []sftpDeleteSettle // deletions that ended while the panel was busy
 	dialogError             string
 	dialogErrorSelection    ui.TextSelectionState // what the user selected of dialogError, to copy it
 	moveAfterRename         bool
+	keepRenameSelection     bool
 	moveTargetDir           string
 	panelDrag               sftpPanelDrag
 	deferredPanelListings   [2]func()

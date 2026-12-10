@@ -342,7 +342,7 @@ export function ContributorsExperience({ data, lang }: { data: ContributorActivi
                   <Award size={17} aria-hidden /> {text.claim}
                 </button>
               ) : (
-                <a href="https://github.com/t8y2/motty/issues/11" target="_blank" rel="noopener noreferrer">
+                <a href="https://github.com/RebelEcho/ssh/issues/11" target="_blank" rel="noopener noreferrer">
                   {text.viewGuide}
                   <ExternalLink size={14} aria-hidden />
                 </a>

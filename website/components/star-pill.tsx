@@ -11,7 +11,7 @@ const STAR_ARIA = `GitHub – ${starSnapshot.stars.toLocaleString('en-US')} star
 export function StarPill() {
   return (
     <a
-      href="https://github.com/t8y2/motty"
+      href="https://github.com/RebelEcho/ssh"
       target="_blank"
       rel="noreferrer noopener"
       aria-label={STAR_ARIA}

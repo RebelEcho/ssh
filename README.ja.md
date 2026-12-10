@@ -107,10 +107,6 @@ Windows のビルドは、証明書が設定されている場合に署名され
 brew install --cask motty
 ```
 
-```powershell
-scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
-scoop install t8y2/motty
-```
 
 cask は公証済みのディスクイメージをインストールし、自己更新するものとしてマークされているため、
 インストールしたコピーは自動的に更新されます。Scoop はポータブル版をインストールします：その

@@ -99,10 +99,6 @@ AUR 和 `.AppImage` 暂不提供。
 brew install --cask motty
 ```
 
-```powershell
-scoop bucket add t8y2 https://github.com/t8y2/scoop-bucket
-scoop install t8y2/motty
-```
 
 cask 安装的是已公证的磁盘映像，并标记为自行更新，安装后的副本会原地升级。自行解压的
 Windows 便携版在有签名更新时也可原地升级，并保留 `motty-data`。旧版便携版需要先手动
