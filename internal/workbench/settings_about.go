@@ -315,31 +315,29 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 		if !communityDisabled {
 			page.group(m.About.CommunityTitle, func() {
 				page.tileBox(func() {
-				page.pair(func() {
-					page.linkCard(hitAboutQQ, aboutQQMark, m.About.QQ, m.About.QQDescription)
-				}, func() {
-					page.linkCard(hitAboutWeChat, aboutWeChatMark, m.About.WeChat, m.About.WeChatDescription)
+					page.pair(func() {
+						page.linkCard(hitAboutQQ, aboutQQMark, m.About.QQ, m.About.QQDescription)
+					}, func() {
+						page.linkCard(hitAboutWeChat, aboutWeChatMark, m.About.WeChat, m.About.WeChatDescription)
+					})
+					page.pair(func() {
+						page.linkCard(hitAboutDiscord, aboutDiscordMark, m.About.Discord, "")
+					}, func() {
+						page.linkCard(hitAboutIssues, aboutIssuesMark, m.About.Issues, "")
+					})
 				})
-				page.pair(func() {
-					page.linkCard(hitAboutDiscord, aboutDiscordMark, m.About.Discord, "")
-				}, func() {
-					page.linkCard(hitAboutIssues, aboutIssuesMark, m.About.Issues, "")
-				})
-			})
 			})
 			page.group(m.About.ProjectTitle, func() {
 				page.tileBox(func() {
-				page.pair(func() {
-					page.linkCard(hitAboutRepo, aboutRepoMark, m.About.Repo, "")
-				}, func() {
-					page.linkCard(hitAboutDocs, aboutDocsMark, m.About.Docs, "")
+					page.pair(func() {
+						page.linkCard(hitAboutRepo, aboutRepoMark, m.About.Repo, "")
+					}, func() {
+						page.linkCard(hitAboutDocs, aboutDocsMark, m.About.Docs, "")
+					})
+					page.pair(func() {
+						page.linkCard(hitAboutViva, aboutVivaMark, m.About.Viva, "")
+					}, func() {})
 				})
-				page.pair(func() {
-					page.linkCard(hitAboutViva, aboutVivaMark, m.About.Viva, "")
-				}, func() {})
-				})
-			})
-		}
 			})
 		}
 	})

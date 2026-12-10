@@ -25,7 +25,7 @@ permissions:
 env:
   # Keep in step with .github/workflows/tests.yml. Move both in the same commit
   # that needs a newer Viva API.
-  VIVA_REF: b036c884fa0720f708c6cf3c22cc3ce6712fa728
+  VIVA_REF: 96a6e96b3c68fab5c98c28b75b4d8245a69165f9
   CUSTOM_TAGS: noupdates,nocommunity
 
 concurrency:

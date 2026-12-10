@@ -165,7 +165,7 @@ shows the same people as a wall of avatars.
   `/api/auth/*` invokes Functions (`website/public/_routes.json`), so the rest of
   the static site is served as files.
 - **One-time OAuth setup**: create a GitHub OAuth App whose callback URL is
-  `https://motty.page/api/auth/github/callback`, then set three variables on the
+  `https://github.com/RebelEcho/ssh/api/auth/github/callback`, then set three variables on the
   `motty-page` Pages project (*Settings → Environment variables*, production and
   preview): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `SESSION_SECRET` (a
   long random string used to sign cookies). Until they exist, `me` answers

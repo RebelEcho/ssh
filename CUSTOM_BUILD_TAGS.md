@@ -5,6 +5,21 @@
 所有改动均为"加门 + 加条件"，没有删除/重写上游实现，因此以后 rebase 上游
 代码时冲突面最小。
 
+## 上游同步（2026-12-10）
+
+本 fork 已 rebase 到上游 **0.4.72**（upstream/main，base `1b9497bc` 起的
+8 个定制提交全部重放）。注意：
+
+- Viva 钉到上游当前配对提交 `96a6e96b`（tests.yml 里的 `314cc117` 已滞后，
+  缺 `MenuItems.Align` 等新 API；motty main 与 viva main 同步演进）。
+- 上游把 `FilesClearUploads` 重命名/扩展为 `FilesClearCompleted`
+  （清除上传+下载记录），`sftp_clear_uploads` JSON 键保持兼容；定制管线
+  的 `sftp_transfer_archive` 设置键不变。
+- `compressCommand` 签名变为 `(directory, []string, destination)`，
+  管线调用已同步。
+- 上游在窗口工具栏新增 terminal-only / app-navigation 按钮，GitHub 按钮
+  的 nocommunity 门保持有效。
+
 ## 两个 tag
 
 | tag | 作用 |
