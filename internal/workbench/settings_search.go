@@ -621,6 +621,8 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 	row(settingsAbout, about.Platform, facts.platform)
 	row(settingsAbout, about.Build, facts.buildText(about))
 	row(settingsAbout, about.Runtime, facts.runtime)
+	row(settingsAbout, about.Maintainer, aboutMaintainerName)
+	row(settingsAbout, about.BuildKind, about.BuildKindValue)
 	group(settingsAbout, about.InfoTitle, about.CopyRow, "")
 	// The search index must list only what the page draws: a hidden row that
 	// stays here would open the category scrolled to a label that is not there.
@@ -639,6 +641,9 @@ func (state *State) eachSettingsEntry(add func(settingsEntry)) {
 		row(settingsAbout, about.Docs, "")
 		row(settingsAbout, about.Viva, "")
 	}
+	row(settingsAbout, about.MaintainerPage, aboutMaintainerURL)
+	row(settingsAbout, about.ForkSource, aboutForkRepoURL)
+	row(settingsAbout, about.ForkIssues, aboutForkIssuesURL)
 }
 
 // previewSettingsResult moves the page to a result without leaving the search:

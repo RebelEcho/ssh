@@ -4,6 +4,7 @@
 package workbench
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/vivaui/viva/gfx"
@@ -69,6 +70,21 @@ func TestFeatureGatesHideWhatTheCustomBuildPromises(t *testing.T) {
 	}
 	if _, ok := hitByID(&canvas, hitAboutQQ); ok != !communityDisabled {
 		t.Errorf("community link present=%v, want %v", ok, !communityDisabled)
+	}
+
+	// The fork's own facts and links are painted in every build.
+	for _, label := range []string{about.Maintainer, about.BuildKind, about.ForkTitle, about.MaintainerPage, about.ForkSource, about.ForkIssues} {
+		if !texts[label] {
+			t.Errorf("the fork's %q is not painted", label)
+		}
+	}
+	for _, id := range []gfx.ID{hitAboutForkMaintainer, hitAboutForkRepo, hitAboutForkIssues} {
+		if _, ok := hitByID(&canvas, id); !ok {
+			t.Errorf("the fork's link %v is not painted", id)
+		}
+	}
+	if facts := aboutFacts(); !strings.Contains(facts.copyText, "maintainer: "+aboutMaintainerName) || !strings.Contains(facts.copyText, aboutForkRepoURL) {
+		t.Errorf("the copied facts do not name the fork: %q", facts.copyText)
 	}
 
 	// The window bar's GitHub link follows nocommunity too.

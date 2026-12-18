@@ -20,6 +20,12 @@ type AboutMessages struct {
 	BuildUnavailable string
 	Runtime          string
 
+	// The fork's own facts: who maintains this custom build and what it leaves
+	// out, shown beside the build facts in every build.
+	Maintainer     string
+	BuildKind      string
+	BuildKindValue string
+
 	// The update controls sit beside those facts, because they act on the copy
 	// the facts describe.
 	UpdateTitle string
@@ -46,4 +52,11 @@ type AboutMessages struct {
 	Viva string
 	Join string
 	Open string
+
+	// The custom build's own places: the maintainer's profile, this fork's
+	// repository and where its problems are reported.
+	ForkTitle      string
+	MaintainerPage string
+	ForkSource     string
+	ForkIssues     string
 }

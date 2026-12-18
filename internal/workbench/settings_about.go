@@ -16,15 +16,6 @@ import (
 
 // Where the project and its community are. A moved group or site is changed in
 // one place, so the page and its help text cannot drift apart.
-const (
-	aboutQQURL      = "https://qm.qq.com/cgi-bin/qm/qr?k=&group_code=1131573299"
-	aboutWeChatURL  = "https://docs.qq.com/doc/DVXBGYnFFdm9UWkVP"
-	aboutDiscordURL = "https://discord.gg/6s5tn9H4p2"
-	aboutIssuesURL  = "https://github.com/t8y2/motty/issues"
-	aboutRepoURL    = "https://github.com/t8y2/motty"
-	aboutDocsURL    = "https://motty.page"
-	aboutVivaURL    = "https://vivaui.dev"
-)
 
 // linkMark is how a place to go is drawn: the glyph and its size, the chip it
 // stands on and the color it is drawn in. A glyph that carries colors of its
@@ -133,6 +124,7 @@ func readAboutFacts(info *debug.BuildInfo) aboutBuildInfo {
 	if facts.build != "" {
 		facts.copyText += "build: " + facts.build + "\n"
 	}
+	facts.copyText += forkCopyLines()
 	return facts
 }
 
@@ -301,6 +293,7 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 					}, func() {
 						page.factTile(iconTerminal, m.About.Runtime, facts.runtime)
 					})
+					page.paintForkFacts()
 				})
 			})
 		})
@@ -340,6 +333,7 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 				})
 			})
 		}
+		page.paintForkLinks()
 	})
 }
 
@@ -364,7 +358,7 @@ func (state *State) clickAboutSettings(id gfx.ID) bool {
 	case hitAboutViva:
 		state.openExternal(aboutVivaURL)
 	default:
-		return false
+		return state.clickForkLink(id)
 	}
 	return true
 }
