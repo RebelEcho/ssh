@@ -38,7 +38,7 @@ apply to the retained matching cells. They follow scrolling and reflow, and
 are discarded if the matched text was overwritten or evicted before a delayed
 action runs. Existing rules created before action selection continue as Send Text.
 
-For the login workflow in [#2591](https://github.com/t8y2/motty/issues/2591), use
+For the "run a command once the login banner appears" workflow, use
 `^Last login:` as the output pattern, select the host or group in **Scope**, and
 enter the following text.
 

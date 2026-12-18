@@ -9,6 +9,13 @@ import (
 	"github.com/vivaui/viva/gfx"
 )
 
+// gateTrayWindow is the minimal window the tray registers against; upstream's
+// own tray tests were pruned, so the gate test carries its own copy.
+type gateTrayWindow struct{ hidden bool }
+
+func (window *gateTrayWindow) Show()        { window.hidden = false }
+func (window *gateTrayWindow) Hidden() bool { return window.hidden }
+
 // TestFeatureGatesHideWhatTheCustomBuildPromises drives the real State and
 // paints the real pages, so the build tags are proven to remove the controls
 // rather than merely compiling. It runs in both builds: the plain build asserts
@@ -46,7 +53,7 @@ func TestFeatureGatesHideWhatTheCustomBuildPromises(t *testing.T) {
 		t.Errorf("updateAtStart=%v, updatesDisabled=%v", state.updateAtStart, updatesDisabled)
 	}
 	tray := NewTray(nil)
-	tray.Add(state, &fakeTrayWindow{})
+	tray.Add(state, &gateTrayWindow{})
 	for _, item := range tray.Menu() {
 		if item.ID == "check-updates" && updatesDisabled {
 			t.Error("the tray still offers check-updates in a noupdates build")

@@ -599,6 +599,7 @@ func (state *State) clickFilesSettings(id gfx.ID) bool {
 		state.save()
 	case hitSettingsTransferArchive:
 		state.sftpTransferArchive = !state.sftpTransferArchive
+		state.save()
 	case hitSettingsPinnedSFTPTab:
 		state.sftpPinnedTab = !state.sftpPinnedTab
 		state.sftpPinnedTabDismissed = false

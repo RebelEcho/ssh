@@ -5,6 +5,19 @@
 所有改动均为"加门 + 加条件"，没有删除/重写上游实现，因此以后 rebase 上游
 代码时冲突面最小。
 
+## 上游同步（2026-12-18）
+
+本 fork 已 rebase 到上游 **0.4.91**（tag `v0.4.91`，`a4603b30`；7 个定制提交全部重放）。
+
+- Viva 钉随上游 tests.yml 同步到 `0e902ec8`。
+- 上游 `1bec2a0e` 裁掉了 tray/launch/settings_about/window_bar_layout 等一批
+  测试文件；定制门测试（`features_gates_test.go`、`chrome_test.go`）不受影响，
+  自带托盘桩 `gateTrayWindow`。上游同时删掉了 `ai_mcp_level_test.go`，
+  之前为 Windows 补的 `ai_hub_stub_windows_test.go` 桩已移除。
+- 上游 Files 设置页改用 `demoToggleRow` 演示行，"传输"组挪到独立分组；
+  「文件夹传输自动压缩打包」开关跟随放在 `FilesClearCompleted` 之后。
+- 工具栏 SFTP 组新增 locate-from-terminal 按钮，GitHub 按钮的 nocommunity 门保持有效。
+
 ## 上游同步（2026-12-10）
 
 本 fork 已 rebase 到上游 **0.4.72**（upstream/main，base `1b9497bc` 起的

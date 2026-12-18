@@ -33,7 +33,9 @@ func TestToolbarHintsFollowShortcutBindings(t *testing.T) {
 	check(hitHostsPanel, state.messages.HostsPanel.Toggle, state.shortcuts.labels[shortcutHostsPanel])
 	check(hitPaneSplitVertical, state.messages.PaneSplitVertical, state.shortcuts.labels[shortcutPaneSplitVertical])
 	check(hitSFTPOpen, state.messages.TipFiles, state.shortcuts.labels[shortcutSFTP])
-	check(hitGitHub, state.messages.LabelGitHub, "")
+	if !communityDisabled {
+		check(hitGitHub, state.messages.LabelGitHub, "")
+	}
 
 	custom := keymap.Chord{Modifiers: keymap.Primary | gfx.ModifierAlt, Char: 'x'}
 	if _, ok := state.shortcuts.bind(shortcutHostsPanel, custom); !ok {
