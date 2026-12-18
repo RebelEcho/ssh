@@ -109,6 +109,24 @@ jobs:
           ../viva-cli build --target "${{ matrix.target }}" --arch "${{ matrix.arch }}" \
             -tags "${{ env.CUSTOM_TAGS }}" -o "$program" ./cmd/motty
 
+      # The custom build promises no updater and no upstream links. The gates
+      # stop the code; this proves the binary does not even carry the strings.
+      - name: Prove the binary carries no updater or upstream strings
+        shell: bash
+        working-directory: motty
+        run: |
+          program="../motty-custom-${{ matrix.name }}"
+          if [ "${{ matrix.target }}" = windows ]; then program="$program.exe"; fi
+          status=0
+          for needle in 'dl.motty.page' 'api.github.com/repos/t8y2' 'github.com/t8y2/motty' \
+                        'Check for Updates' '检查更新' '檢查更新' 'qm.qq.com' 'discord.gg' 'vivaui.dev'; do
+            if grep -q -a -F "$needle" "$program"; then
+              echo "::error::the custom binary still carries '$needle'"
+              status=1
+            fi
+          done
+          exit $status
+
       - name: Package Windows (portable zip + exe-only zip)
         if: matrix.target == 'windows'
         shell: bash

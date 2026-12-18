@@ -28,6 +28,9 @@ func TestToolsCatalogIsCompleteInBothLanguages(t *testing.T) {
 	for index := 0; index < english.NumField(); index++ {
 		name := english.Type().Field(index).Name
 		en, zh := english.Field(index).String(), chinese.Field(index).String()
+		if gatedMessage("Tools." + name) {
+			continue
+		}
 		if strings.TrimSpace(en) == "" || strings.TrimSpace(zh) == "" {
 			t.Errorf("%s is empty: %q / %q", name, en, zh)
 			continue

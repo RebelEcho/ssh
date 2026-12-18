@@ -115,6 +115,9 @@ func TestPackageFormatNamesEachInstallationPackage(t *testing.T) {
 }
 
 func TestDownloadResumesAnInterruptedPackage(t *testing.T) {
+	if MirrorFeed == "" {
+		t.Skip("a noupdates build carries no feed URL")
+	}
 	content := bytes.Repeat([]byte("motty"), 8192)
 	half := len(content) / 2
 	var ranges []string

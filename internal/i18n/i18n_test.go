@@ -69,6 +69,9 @@ func checkFilled(t *testing.T, value reflect.Value, path string) {
 	t.Helper()
 	switch value.Kind() {
 	case reflect.String:
+		if gatedMessage(path) {
+			return
+		}
 		if strings.TrimSpace(value.String()) == "" {
 			t.Errorf("%s is empty", path)
 		}

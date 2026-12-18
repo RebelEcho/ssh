@@ -30,20 +30,6 @@ import (
 // Current is the version of this build. A test keeps it equal to viva.toml's.
 const Current = buildinfo.Version
 
-// Feed is the GitHub release the project publishes its builds to.
-const Feed = "https://api.github.com/repos/t8y2/motty/releases/latest"
-
-// MirrorFeed is the copy of the newest release on the download host. Unlike
-// Feed it names every file with its size and SHA-256, which is what a download
-// is checked against.
-const MirrorFeed = "https://dl.motty.page/latest.json"
-
-// VivaFeed is the signed Ed25519 feed an installed copy moves to: the same
-// release data as MirrorFeed, in the format github.com/vivaui/viva/update
-// reads, with a patch per asset. It is published beside MirrorFeed while old
-// versions still read that one; see the update ADR.
-const VivaFeed = "https://dl.motty.page/viva/latest.json"
-
 // VivaPublicKey is the base64 Ed25519 public key that signs VivaFeed. Its
 // private half is MOTTY_VIVA_UPDATE_KEY in CI, never in the repository.
 const VivaPublicKey = "nmgLeV6s/EOjzzDOC7G59NotyGPqjTY4/6Ejd4KpcbY="
@@ -382,7 +368,7 @@ func checkVivaPackageAt(ctx context.Context, client *http.Client, feedURL string
 		},
 	}
 	if release.URL == "" {
-		release.URL = "https://github.com/t8y2/motty/releases/tag/v" + feed.Latest.Version
+		release.URL = releaseTagURL(feed.Latest.Version)
 	}
 	return release, nil
 }
@@ -499,7 +485,7 @@ var fetchReleaseNotes = releaseNotes
 // and falls back to the GitHub release body. A failed lookup leaves the dialog
 // saying there are no notes.
 func releaseNotes(ctx context.Context, client *http.Client, version string) string {
-	githubURL := "https://api.github.com/repos/t8y2/motty/releases/tags/v" + version
+	githubURL := releaseNotesURL(version)
 	return releaseNotesFrom(ctx, client, MirrorFeed, githubURL, version)
 }
 
