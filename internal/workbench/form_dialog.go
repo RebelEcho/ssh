@@ -23,9 +23,11 @@ var (
 	hitFormSubmit         = tree.ID(formDialogHits, "form-submit")
 	hitFormTest           = tree.ID(formDialogHits, "form-test")
 	hitFormBack           = tree.ID(formDialogHits, "form-back")
+	hitFormAlt            = tree.ID(formDialogHits, "form-alt")
 	hitFormCancel         = tree.ID(formDialogHits, "form-cancel")
 	hitFormClose          = tree.ID(formDialogHits, "form-close")
 	hitFormCheckbox       = tree.ID(formDialogHits, "form-checkbox")
+	hitFormCheckHelp      = tree.ID(formDialogHits, "form-check-help")
 	hitFormFieldCheck     = tree.Sub(formDialogHits, tree.Name("form-field-check"))
 	hitFormChoiceList     = tree.Sub(formDialogHits, tree.Name("form-choice"))
 	hitFormChoicesDismiss = tree.ID(formDialogHits, "form-choices-dismiss")
@@ -35,7 +37,7 @@ var (
 	formDialogScope = tree.ID(formDialogHits, "scope")
 )
 
-const maxFormFields = 10
+const maxFormFields = 11
 
 // formTextareaHeight is the height of a multiline field's slot, its title
 // included: about seven rows of text under the title.
@@ -56,7 +58,10 @@ type formField struct {
 	choices     []string
 	choiceNotes map[string]string
 	choicesOpen bool
-	editor      text.Editor
+	// path marks a field that holds a path: the keyboard's entry into it selects
+	// the whole path, ready to be replaced (#3549, ui.SelectAllOnFocus).
+	path   bool
+	editor text.Editor
 	// pageField and pageBound are the page field declared over the editor; row is its
 	// labelled row and shown reveals a secret one. A multiline field is a page text
 	// area, area, bound to the same editor; reveal is, for a secret one, the words
@@ -73,6 +78,7 @@ type formField struct {
 // the text of an error to show (the form stays open) or "" when the work is done
 // or started, which closes the form.
 type formDialog struct {
+	refreshLabels      func(*formDialog)
 	title, description string
 	submit             string
 	submitLabel        func(*formDialog) string
@@ -88,7 +94,8 @@ type formDialog struct {
 	// line behind a dialog is not seen.
 	testNote string
 	// A form may ask for explicit consent after its fields. The caller owns
-	// the label, explanation and saved value; other forms have no checkbox.
+	// the label, explanation and saved value; the explanation is shown by the
+	// help icon beside the label. Other forms have no checkbox.
 	checkLabel, checkDescription string
 	checked                      bool
 	batchEdit                    bool
@@ -101,7 +108,14 @@ type formDialog struct {
 	run                          func(*State, *formDialog) string
 	// cancel, if set, runs instead of closing when the user cancels; a form that
 	// stands between two screens uses it to go back.
-	cancel func(*State)
+	cancel      func(*State)
+	cancelLabel string
+	// alt, if set, adds one more action beside Cancel and Submit. The dialog
+	// closes first and alt runs on the window thread; errors it finds are its
+	// own to report. initial, when non-zero, changes which control starts focused.
+	alt      func(*State)
+	altLabel string
+	initial  gfx.ID
 }
 
 // openForm shows a form. The fields are copied in; use the returned form to
@@ -197,6 +211,13 @@ func (state *State) clickForm(id gfx.ID) {
 			state.closeModal()
 			form.back(state, &form)
 		}
+	case hitFormAlt:
+		alt := state.form.alt
+		state.clearFormTestStatus()
+		state.closeModal()
+		if alt != nil {
+			alt(state)
+		}
 	case hitFormCancel, hitFormClose:
 		cancel := state.form.cancel
 		state.clearFormTestStatus()
@@ -277,7 +298,7 @@ func (form *formDialog) bodyHeight(theme *base.Theme) float32 {
 		height += form.slotHeight(theme, index)
 	}
 	if form.checkLabel != "" {
-		height += 72
+		height += formConsentHeight
 	}
 	return height
 }
@@ -291,6 +312,9 @@ const (
 	formBodyPad     = float32(4)
 	formProblemLine = float32(18)
 	formProblemGap  = float32(12)
+	// formConsentHeight is the consent row's height: its checkbox and help
+	// icon, with the room above and below them.
+	formConsentHeight = float32(36)
 )
 
 // formProblemHeight is the room the error or test note under the form's fields
@@ -337,6 +361,9 @@ func (state *State) declareFormDialog() {
 	if form.batchEdit {
 		initial = hitFormFieldCheck.At(0)
 	}
+	if !form.initial.IsZero() {
+		initial = form.initial
+	}
 	viewport := dialogViewport()
 	bodyHeight := form.bodyHeight(ui.PageTheme()) + state.formProblemHeight(ui.Canvas(), form.formProblem())
 	height := dialogContentHeight(ui.Canvas(), *ui.PageTheme(), viewport, formWidth, form.description, bodyHeight)
@@ -350,14 +377,21 @@ func (state *State) declareFormDialog() {
 	})
 	dialog.Body(func() { state.declareFormDialogBody() })
 	dialog.Footer(func() {
+		cancelLabel := state.messages.Cancel
+		if form.cancelLabel != "" {
+			cancelLabel = form.cancelLabel
+		}
 		actions := []components.ButtonAction{
-			{ID: hitFormCancel, Label: state.messages.Cancel, Variant: components.ButtonSecondary},
+			{ID: hitFormCancel, Label: cancelLabel, Variant: components.ButtonSecondary},
 		}
 		if form.back != nil {
 			actions = append(actions, components.ButtonAction{ID: hitFormBack, Label: form.backLabel, Variant: components.ButtonDefault})
 		}
 		if form.test != nil {
 			actions = append(actions, components.ButtonAction{ID: hitFormTest, Label: state.messages.Tools.SyncTest, Variant: components.ButtonDefault, Disabled: form.testRunning})
+		}
+		if form.alt != nil {
+			actions = append(actions, components.ButtonAction{ID: hitFormAlt, Label: form.altLabel, Variant: components.ButtonDefault})
 		}
 		variant := components.ButtonPrimary
 		if form.danger {
@@ -386,11 +420,16 @@ func (state *State) declareFormDialogBody() {
 			state.declareFormFields()
 		}
 		if form.checkLabel != "" {
-			ui.Column().Height(72).Gap(2).PadSides(8, 0, 4, 0).Children(func() {
-				ui.Row().Height(24).Items(ui.Center).Children(func() {
+			ui.Column().Height(formConsentHeight).PadSides(8, 0, 4, 0).Children(func() {
+				ui.Row().Height(24).Gap(8).Items(ui.Center).Children(func() {
 					ui.Checkbox(state.pageFlag(form.checked), form.checkLabel).Hit(hitFormCheckbox, form.checkLabel)
+					if form.checkDescription != "" {
+						// The hit carries the explanation as its hint; the window tooltip
+						// opens it beside the icon where it covers neither fields nor actions.
+						ui.Icon(lucideIcons[iconHelp]).Size(16, 16).Muted().Shrink(0).
+							HitWith(hitFormCheckHelp, form.checkDescription, gfx.HitOptions{SkipFocus: true, Hint: form.checkDescription})
+					}
 				})
-				ui.Paragraph(form.checkDescription, 2).FontSize(metrics.FontSizeS).LineHeight(16).Color(state.pal.muted).MarginSides(0, 0, 0, 28)
 			})
 		}
 		state.problemWrapC(form.dialogError)
@@ -499,7 +538,11 @@ func (state *State) declareFormField(i int) {
 	field.pageField.Secure = field.secure && !field.shown
 	var anchor ui.Box
 	ui.FormField(&field.row, field.label).FillWidth().Height(dialogRowHeight(ui.PageTheme())).Children(func() {
-		box := ui.TextField(&field.pageField, field.label, field.placeholder, ui.WithID(hitFormFieldList.At(i)))
+		opts := []ui.Option{ui.WithID(hitFormFieldList.At(i))}
+		if field.path {
+			opts = append(opts, ui.SelectAllOnFocus())
+		}
+		box := ui.TextField(&field.pageField, field.label, field.placeholder, opts...)
 		// The list hangs off the field itself, not its labelled row, so the
 		// panel lines up with the control's edges and leaves no seam over it.
 		anchor = box

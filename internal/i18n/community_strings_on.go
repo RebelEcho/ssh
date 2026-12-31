@@ -4,7 +4,7 @@ package i18n
 
 const communityStringsGated = false
 
-// init restores upstream update/community copy that the custom build omits.
+// init restores upstream community copy that the custom build omits.
 func init() {
 	englishAbout.CommunityTitle = "Community"
 	englishAbout.QQ = "QQ group"
@@ -42,4 +42,16 @@ func init() {
 	traditionalAbout.Docs = "官網與文件"
 	traditionalAbout.Viva = "Viva"
 	traditionalAbout.Join = "加入"
+	russianMessages.About.CommunityTitle = "Сообщество"
+	russianMessages.About.QQ = "Группа в QQ"
+	russianMessages.About.QQDescription = "Группа 1131573299: вопросы, отзывы и общение."
+	russianMessages.About.WeChat = "Группа в WeChat"
+	russianMessages.About.WeChatDescription = "Чтобы вступить в группу, откройте документ в Tencent Docs и отсканируйте QR-код."
+	russianMessages.About.Discord = "Группа в Discord"
+	russianMessages.About.Issues = "Сообщить о проблеме"
+	russianMessages.About.ProjectTitle = "Проект"
+	russianMessages.About.Repo = "Репозиторий исходного кода"
+	russianMessages.About.Docs = "Сайт и документация"
+	russianMessages.About.Viva = "Viva"
+	russianMessages.About.Join = "Присоединиться"
 }

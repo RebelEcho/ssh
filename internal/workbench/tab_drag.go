@@ -146,6 +146,9 @@ func (state *State) tabDragPointer(event gfx.PointerEvent) (gfx.EventResult, boo
 					return gfx.EventResult{}, false
 				}
 				switch state.tabDoubleClick {
+				case tabDoubleClickTerminal:
+					session, _ := state.tabSessionForWorkspace(id)
+					return state.duplicateTerminalSession(session), true
 				case tabDoubleClickRename:
 					// A double click names the tab in place, as it does on a
 					// split pane's bar below; the first click has already made
@@ -166,9 +169,6 @@ func (state *State) tabDragPointer(event gfx.PointerEvent) (gfx.EventResult, boo
 				case tabDoubleClickNone:
 					return gfx.EventResult{Handled: true}, true
 				default:
-					// The default is a duplicate, the way Xshell and WindTerm
-					// open another session from a tab. The first click has
-					// already made the tab active; this event asks for the copy.
 					if state.duplicateTab(id) {
 						return gfx.EventResult{Handled: true, Repaint: true, Focus: state.activeTerminalFocusHit()}, true
 					}
@@ -181,17 +181,6 @@ func (state *State) tabDragPointer(event gfx.PointerEvent) (gfx.EventResult, boo
 					if session := state.tabSession(tab); session != nil {
 						drag.host, drag.hasHost = session.host, true
 					}
-				}
-			}
-		} else if state.modal == modalNone && state.activeSection == sectionTerminal &&
-			state.deck.PaneMaximized(state.deck.ActiveWorkspace()) &&
-			(event.Button == gfx.PointerButtonPrimary || event.Button == gfx.PointerButtonNone) &&
-			event.ClickCount == 2 && event.Target.Scope() == hitWorkspaceFocusTab {
-			pane, ok := state.deck.Pane(state.deck.ActiveWorkspace(), layoutcore.PaneID(item(event.Target)))
-			if ok {
-				if session, exists := state.sessionByIDPointer(uint32(pane.SessionID)); exists {
-					state.openTerminalRename(session)
-					return gfx.EventResult{Handled: true, Repaint: true}, true
 				}
 			}
 		} else if pane, session, ok := state.paneBarAt(event); ok {
@@ -838,6 +827,8 @@ func (state *State) reconcileDragHosts() {
 		if state.hostGridDrag.state.Dragging() {
 			state.hostGridDrag.state.Cancel()
 		}
+		state.workspaceLibraryDrag.Cancel()
+		state.workspaceLibraryPointerID = ""
 		if state.toolbarDock.drag.active {
 			state.toolbarDock.drag = toolbarDockDrag{}
 		}
@@ -1024,8 +1015,10 @@ func (state *State) drawTabDragEdge(d *ui.DrawContext) {
 	canvas.DrawPath(tearOffCorners[3], gfx.Rect{X: right - r, Y: bottom - r, Width: r, Height: r}, style)
 }
 
-// tearOffEdge is the thickness of the line round a window a tab is dragged out of.
-const tearOffEdge = float32(2)
+const (
+	tearOffEdge        = float32(2)
+	windowCornerRadius = float32(10)
+)
 
 // tearOffCorners are the arcs that carry that line round the window's four
 // corners (top-left, top-right, bottom-left, bottom-right), as strokes whose

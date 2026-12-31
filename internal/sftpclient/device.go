@@ -18,6 +18,7 @@ import (
 // backend: one shell command, and one file stream in each direction. The
 // process handling stays with the transport package.
 type DeviceRunner interface {
+	// Run returns what the command printed as well when it exits non-zero.
 	Run(command string) ([]byte, error)
 	OpenRead(path string) (io.ReadCloser, error)
 	OpenWrite(path string, append bool) (io.WriteCloser, error)
@@ -39,7 +40,7 @@ func IsDevice(remote Remote) bool {
 // IsApproximate reports a backend whose listing is `ls` output rather than a
 // protocol's own metadata.
 func IsApproximate(remote Remote) bool {
-	return IsSCP(remote) || IsDevice(remote)
+	return IsSCP(remote) || IsDevice(remote) || IsContainer(remote)
 }
 
 type deviceRemote struct {
@@ -68,6 +69,29 @@ func (remote *deviceRemote) Getwd() (string, error) {
 	return directory, nil
 }
 
+// listFolder is the end of a folder listing. `ls` exits non-zero when it could
+// not read a single entry, although it printed all the others. The last line
+// says that `ls` ran to its end, which a dropped connection does not print.
+const listFolder = "ls -lA -- {} || { status=$?; echo \"exit $status\"; exit $status; }"
+
+// parseFolderListing reads the output of listFolder. The entries `ls` could not
+// read are left out, like in the listing of an OpenSSH server. A folder it
+// could read nothing of is still an error.
+func parseFolderListing(out []byte, err error) ([]os.FileInfo, error) {
+	if err == nil {
+		return parseDeviceListing(out), nil
+	}
+	text := strings.TrimRight(string(out), "\r\n")
+	if last := text[strings.LastIndexByte(text, '\n')+1:]; !strings.HasPrefix(last, "exit ") {
+		return nil, err
+	}
+	infos := parseDeviceListing(out)
+	if len(infos) == 0 {
+		return nil, err
+	}
+	return infos, nil
+}
+
 // ReadDir lists a folder with `ls`. Android's toolbox prints a date the same
 // way a desktop coreutils does, and both forms are read here. A trailing slash
 // asks `ls` to list the directory a symbolic link points at (such as /sdcard)
@@ -77,15 +101,15 @@ func (remote *deviceRemote) ReadDir(directory string) ([]os.FileInfo, error) {
 	if target != "" && !strings.HasSuffix(target, "/") {
 		target += "/"
 	}
-	command, err := scpclient.Command("ls -lA -- {}", target)
+	command, err := scpclient.Command(listFolder, target)
 	if err != nil {
 		return nil, err
 	}
-	out, err := remote.runner.Run(command)
+	infos, err := parseFolderListing(remote.runner.Run(command))
 	if err != nil {
 		return nil, mapDeviceError(err, directory)
 	}
-	return parseDeviceListing(out), nil
+	return infos, nil
 }
 
 // Open streams one file from the device.
@@ -330,15 +354,20 @@ func mapDeviceError(err error, name string) error {
 		return fmt.Errorf("%s: %w", name, os.ErrPermission)
 	case strings.Contains(text, "not a directory"):
 		return fmt.Errorf("%s: %w", name, os.ErrInvalid)
+	case strings.Contains(text, "file exists"):
+		return fmt.Errorf("%s: %w", name, os.ErrExist)
 	}
 	return err
 }
 
 type deviceInfo struct {
-	name    string
-	size    int64
-	mode    os.FileMode
-	modTime time.Time
+	name     string
+	size     int64
+	mode     os.FileMode
+	modTime  time.Time
+	owner    string
+	group    string
+	hasOwner bool
 }
 
 func (info deviceInfo) Name() string       { return info.name }
@@ -346,7 +375,7 @@ func (info deviceInfo) Size() int64        { return info.size }
 func (info deviceInfo) Mode() os.FileMode  { return info.mode }
 func (info deviceInfo) ModTime() time.Time { return info.modTime }
 func (info deviceInfo) IsDir() bool        { return info.mode.IsDir() }
-func (info deviceInfo) Sys() any           { return nil }
+func (info deviceInfo) Sys() any           { return info }
 
 // parseDeviceListing reads the rows of `ls -lA`. Rows it cannot read are
 // skipped: a device shell prints what it can, and one odd name must not hide
@@ -456,7 +485,11 @@ func parseDeviceLine(line string) (deviceInfo, bool) {
 	if name == "" || strings.ContainsRune(name, 0) {
 		return deviceInfo{}, false
 	}
-	return deviceInfo{name: name, size: size, mode: mode, modTime: modTime}, true
+	return deviceInfo{
+		name: name, size: size, mode: mode, modTime: modTime,
+		owner: columns[1], group: columns[2],
+		hasOwner: columns[1] != "" && columns[2] != "",
+	}, true
 }
 
 var deviceMonths = map[string]time.Month{

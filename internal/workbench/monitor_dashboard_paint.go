@@ -13,6 +13,7 @@ import (
 	"motty/internal/sshconn"
 	"motty/internal/workbench/icons"
 
+	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
 )
@@ -22,7 +23,7 @@ type dashboardRow struct {
 	simplePage                                      int
 	chartIDs                                        [4]gfx.ID
 	snapshot                                        monitoring.Snapshot
-	width                                           int
+	buckets                                         int
 	x                                               []float32
 	values                                          [5][]float32
 	charts                                          [4]dashboardChart
@@ -66,6 +67,14 @@ var dashboardBlue = gfx.RGB(99, 180, 248)
 var dashboardAmber = gfx.RGB(239, 180, 64)
 
 func (s *State) dashboardRow(p *monitoring.Panel, id string, width int) *dashboardRow {
+	return s.readDashboardRow(p, id, max(1, width/8))
+}
+
+func (s *State) dashboardSummary(p *monitoring.Panel, id string) *dashboardRow {
+	return s.readDashboardRow(p, id, 0)
+}
+
+func (s *State) readDashboardRow(p *monitoring.Panel, id string, buckets int) *dashboardRow {
 	d := &s.dashboard
 	if d.rows == nil {
 		d.rows = make(map[string]*dashboardRow)
@@ -80,13 +89,22 @@ func (s *State) dashboardRow(p *monitoring.Panel, id string, width int) *dashboa
 		d.rows[key] = r
 	}
 	version := r.snapshot.Version
-	if width != r.width {
-		version = 0
+	var snap monitoring.Snapshot
+	var changed bool
+	if buckets == 0 {
+		// A chart snapshot already contains its summary. Keep its points until
+		// the sample changes, even across multiple layout passes.
+		snap, changed = d.engine.Summary(p.ID, id, version)
+	} else {
+		if buckets != r.buckets {
+			version = 0
+		}
+		snap, changed = d.engine.Read(p.ID, id, buckets, version)
 	}
-	if snap, changed := d.engine.Read(p.ID, id, max(1, width/8), version); changed {
+	if changed {
 		r.snapshot = snap
 		r.gpuPrepared = ""
-		r.width = width
+		r.buckets = buckets
 		r.cpu = "—"
 		r.memory = "—"
 		r.capacity = ""
@@ -178,7 +196,7 @@ func (s *State) declareDashboardEmpty() ui.Box {
 	}
 	m := s.messages.Dashboard
 	width, height := s.hostsWorkspaceSize()
-	return s.declareEmptyPageRegion(gfx.Rect{Width: width, Height: height}, m.Empty, m.EmptyHint, m.Create, s.pal.muted, hitDashboardNew, iconGauge, true)
+	return s.declareEmptyPageRegion(gfx.Rect{Width: width, Height: height}, m.Empty, "", m.Create, s.pal.muted, hitDashboardNew, iconGauge, true)
 }
 
 // dashboardBar paints one bounded metric as a progress bar, in the metric's
@@ -230,8 +248,8 @@ func dashboardBar(canvas *gfx.Canvas, b gfx.Rect, value float64, color, track gf
 // dashboardHeadingRects is the place of a detailed card's heading and of the
 // controls the page declares over it: its view tabs, its terminal and sudo
 // actions, and the status rect its retry action takes.
-func (s *State) dashboardHeadingRects(c *gfx.Canvas, h Host, b gfx.Rect) dashboardRowControls {
-	out := dashboardRowControls{}
+func (s *State) dashboardHeadingRects(c *gfx.Canvas, h Host, b gfx.Rect, retry bool) dashboardRowControls {
+	out := dashboardRowControls{retryShown: retry}
 	source := s.dashboard.sources[h.CatalogID]
 	canSudo := source != nil && source.session.phase == sshconn.PhaseConnected && source.session.host.System != sshconn.SystemWindows
 	y := b.Y
@@ -279,15 +297,34 @@ func (s *State) dashboardHeadingRects(c *gfx.Canvas, h Host, b gfx.Rect) dashboa
 		}
 		tabsW = max(tabsW, (c.TextWidthWeight(option.Label, s.Theme().Metrics.FontSizeM, gfx.WeightMedium)+44)*float32(count)+6)
 	}
-	statusX := tabsX + tabsW + 8
-	if b.Width < 900 {
-		statusX = addrX + addrW + 12
-	}
 	statusEnd := b.X + b.Width - displayW - 46
 	if canSudo {
 		statusEnd -= 36
 	}
-	statusW := min(float32(125), max(0, statusEnd-statusX))
+	// A failed host must keep its retry action even when the address is
+	// long. The identity text can elide, the action cannot.
+	statusLimit := float32(125)
+	if retry {
+		action := components.BeginButton(c, s.Theme(), gfx.ID{}, gfx.Rect{}).Small().SizeToFit(s.messages.Dashboard.Retry)
+		statusLimit = max(statusLimit, action.BoundsWidth())
+		identityEnd := statusEnd - action.BoundsWidth() - 12
+		if b.Width >= 900 {
+			identityEnd = statusEnd - action.BoundsWidth() - tabsW - 16 - 8
+		}
+		nameW = min(nameW, max(0, identityEnd-b.X-54))
+		addrX = b.X + 54 + nameW
+		addrW = min(addrW, max(0, identityEnd-addrX))
+		if b.Width >= 900 {
+			tabsX = addrX + addrW + 16
+		}
+	}
+	out.name = gfx.Rect{X: b.X + 42, Y: y, Width: nameW, Height: 42}
+	out.address = gfx.Rect{X: addrX, Y: y, Width: addrW, Height: 42}
+	statusX := tabsX + tabsW + 8
+	if b.Width < 900 {
+		statusX = addrX + addrW + 12
+	}
+	statusW := min(statusLimit, max(0, statusEnd-statusX))
 	out.tabs = gfx.Rect{X: tabsX, Y: tabsY, Width: tabsW, Height: 30}
 	out.retry = gfx.Rect{X: statusX, Y: y + 7, Width: statusW, Height: 28}
 	out.terminal = gfx.Rect{X: b.X + b.Width - 32, Y: y + 5, Width: 32, Height: 32}

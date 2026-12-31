@@ -76,6 +76,8 @@ func (w *sftpWindow) clearTransientUI() {
 	w.closeSubtabContextMenu()
 	w.closeSubtabMenus()
 	w.closeHeaderMenu()
+	w.closeDisplaySettings()
+	w.closeContainerMenu()
 	w.ui.menuOpen = false
 }
 
@@ -276,7 +278,7 @@ func (w *sftpWindow) handleSubtabDoubleClick(side int, tab *sftpPaneTab) gfx.Eve
 	w.closeSubtabMenus()
 	w.closeSubtabContextMenu()
 	switch w.owner.tabDoubleClick {
-	case tabDoubleClickRename:
+	case tabDoubleClickRename, tabDoubleClickTerminal:
 		if w.beginSubtabInline(side, tab.id) {
 			return gfx.EventResult{Handled: true, Repaint: true, Focus: hitSFTPSubtabInline}
 		}
@@ -332,6 +334,12 @@ func (w *sftpWindow) duplicatePaneTab(side int, tabID uint64) *sftpPaneTab {
 	pane := &w.panes[side]
 	srcIdx := slices.Index(pane.tabs, src)
 	dir := src.currentDirectory()
+	if src.container != nil {
+		// A tab showing a container is copied as the host tab it belongs to: the
+		// copy lists the host's own folder, never a path that only exists inside
+		// the container.
+		dir = src.hostDirectory()
+	}
 	state := w.owner
 
 	var dup *sftpPaneTab
@@ -349,7 +357,17 @@ func (w *sftpWindow) duplicatePaneTab(side int, tabID uint64) *sftpPaneTab {
 		}
 		if dup == nil {
 			host, _ := src.subtabActionHost()
-			dup = w.openRemoteTabFromHost(side, host, dir, false)
+			if src.container != nil && dir == "" {
+				// The copy is a host tab even when the tab never listed a host
+				// folder. It takes the host's default folder rather than reusing a
+				// live panel, which may itself be showing a container.
+				if live := state.connectedFileSessionForHost(host); live != nil {
+					dup = w.openRemoteTabFromSessionAt(side, live, "", false, false)
+				}
+			}
+			if dup == nil {
+				dup = w.openRemoteTabFromHost(side, host, dir, false)
+			}
 		}
 	}
 	if dup == nil {
@@ -394,6 +412,7 @@ func (w *sftpWindow) openSubtabContextMenu(side int, tabID uint64, at gfx.Point)
 	w.cancelSubtabDrag()
 	w.closeSubtabMenus()
 	w.closeHeaderMenu()
+	w.closeContainerMenu()
 	w.ui.menuOpen = false
 	if w.subtabInlineActive() {
 		w.commitSubtabInline()
@@ -509,7 +528,7 @@ func (w *sftpWindow) openSubtabInTerminal(tab *sftpPaneTab) {
 		}
 	}
 	if tab.hostID != 0 {
-		if live := state.connectedSessionForHostID(tab.hostID, tab.session.host.linkOrigin); live != nil {
+		if live := state.connectedFileSessionForHost(tab.session.host); live != nil {
 			if state.RevealSession(live.ID) {
 				return
 			}
@@ -648,7 +667,7 @@ func (w *sftpWindow) chooseSubtabContextMenuFor(side int, tabID uint64, id gfx.I
 					w.connectPendingTab(tab, true)
 				}
 			} else if tab.canReconnectOwned() {
-				tab.connect()
+				tab.dialOwned(false)
 			}
 		}
 	case hitSFTPSubtabMenuClose:

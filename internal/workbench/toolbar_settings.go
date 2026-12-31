@@ -25,10 +25,11 @@ type toolbarSpec struct {
 }
 
 // Catalog order is visual left-to-right, including entries which only become
-// available in a particular connection/split/local-files context. A -tags
-// nocommunity build omits the GitHub link, which opens the upstream project.
+// available in a particular connection/split/local-files context.
 var toolbarCatalog = toolbarCatalogEntries()
 
+// toolbarCatalogEntries builds the catalog. A -tags nocommunity build omits the
+// GitHub link, which opens the upstream project.
 func toolbarCatalogEntries() [3][]toolbarSpec {
 	entries := [3][]toolbarSpec{
 		toolbarWindow: {
@@ -43,8 +44,9 @@ func toolbarCatalogEntries() [3][]toolbarSpec {
 			// Show latency switch and only its dock position and order are saved here.
 			{"latency", hitToolbarLatency, iconLatency},
 			{"notes", hitNotesPanel, iconNotebook},
+			{"switch-connection", hitSwitchConnection, iconSwitchConnection},
 			{"close-pane", hitPaneClose, iconClose}, {"broadcast", hitBroadcast, iconRadio},
-			{"snippets", hitTerminalSnippets, iconSnippets},
+			{"snippets", hitTerminalSnippets, iconSnippets}, {"command-input", hitComposeToggle, iconFilePen},
 			{"split-horizontal", hitPaneSplitHorizontal, iconColumns2}, {"split-vertical", hitPaneSplitVertical, iconRows2},
 			{"record", hitTerminalRecord, iconRecord}, {"export-recording", hitTerminalRecordingExport, iconFilm},
 			{"save-output", hitTerminalSaveOutput, iconSave},
@@ -55,7 +57,10 @@ func toolbarCatalogEntries() [3][]toolbarSpec {
 			{"containers", hitContainerToolsOpen, iconDocker},
 			{"processes", hitProcessToolsOpen, iconProcess},
 			{"remote-logs", hitServerLogs, iconFileClock},
-			{"mux", hitMuxToggle, iconPanelsTopLeft},
+			{"mux", hitMuxToggle, iconPanelsTopLeft}, {"history", hitHistoryOpen, iconHistory},
+			// Last, so that a rail that was just full folds this away and not a tool
+			// people already find there.
+			{"port-forwarding", hitForwardMenu, iconPortForwards},
 		},
 		toolbarSFTP: {
 			{"upload-file", hitSFTPUpload, iconSFTPUpload}, {"upload-folder", hitSFTPUploadDirectory, iconSFTPUploadDirectory},
@@ -121,7 +126,16 @@ func (prefs *toolbarPreferences) entries(group toolbarGroup) []toolbarEntry {
 	return prefs.layouts[group]
 }
 
+// The upload dropdown already contains folder upload. The standalone
+// folder action and its saved switch are available when the dropdown is off.
+func (state *State) toolbarEntryAvailable(group toolbarGroup, id gfx.ID) bool {
+	return group != toolbarSFTP || id != hitSFTPUploadDirectory || !state.toolbars.entryEnabled(toolbarSFTP, hitSFTPUpload)
+}
+
 func (state *State) toolbarVisible(group toolbarGroup, id gfx.ID) bool {
+	if !state.toolbarEntryAvailable(group, id) {
+		return false
+	}
 	if state.elevated && elevatedHidesTool(id) {
 		return false
 	}
@@ -135,7 +149,14 @@ func (state *State) toolbarVisible(group toolbarGroup, id gfx.ID) bool {
 	if group == toolbarTerminal && id == hitToolbarLatency {
 		return state.terminalShowLatency
 	}
-	for _, entry := range state.toolbars.entries(group) {
+	if group == toolbarWindow && id == hitAppNavigation && state.sessionNavigationFolded() {
+		return true
+	}
+	return state.toolbars.entryEnabled(group, id)
+}
+
+func (prefs *toolbarPreferences) entryEnabled(group toolbarGroup, id gfx.ID) bool {
+	for _, entry := range prefs.entries(group) {
 		if spec, ok := toolbarSpecFor(group, entry.Key); ok && spec.id == id {
 			return entry.Enabled
 		}
@@ -274,6 +295,8 @@ func (state *State) toolbarLabel(id gfx.ID) string {
 		return m.Transfers.Title
 	case hitHostsPanel:
 		return m.HostsPanel.Toggle
+	case hitHistoryOpen:
+		return m.History.Title
 	case hitAIToggle:
 		return m.AIPanel.ToggleTip
 	case hitWindowLocalTerminal:
@@ -294,12 +317,16 @@ func (state *State) toolbarLabel(id gfx.ID) string {
 		return m.Tools.BroadcastTip
 	case hitTerminalSnippets:
 		return m.Tools.SnippetTip
+	case hitComposeToggle:
+		return m.Tools.CommandInput
 	case hitPaneSplitHorizontal:
 		return m.PaneSplitHorizontal
 	case hitPaneSplitVertical:
 		return m.PaneSplitVertical
 	case hitPaneClose:
 		return m.PaneClose
+	case hitSwitchConnection:
+		return m.SwitchConnection
 	case hitRemoteStats:
 		return m.TipStatsStart
 	case hitRemoteToolsOpen:
@@ -313,7 +340,7 @@ func (state *State) toolbarLabel(id gfx.ID) string {
 	case hitServerLogs:
 		return m.RemoteLogs.Title
 	case hitNotesPanel:
-		return state.noteText("Notes", "笔记")
+		return state.noteText("Notes", "笔记", "Заметки")
 	case hitMuxToggle:
 		return m.Mux.Title
 	case hitTerminalRecord:
@@ -334,6 +361,8 @@ func (state *State) toolbarLabel(id gfx.ID) string {
 		return m.LocalProxy.Title
 	case hitSFTPDetach:
 		return m.SFTPWindow.Open
+	case hitForwardMenu:
+		return m.ForwardTitle
 	case hitSFTPUpload:
 		return m.SFTPUpload
 	case hitSFTPUploadDirectory:

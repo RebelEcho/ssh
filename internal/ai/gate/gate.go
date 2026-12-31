@@ -44,6 +44,7 @@ type HostInfo struct {
 	ID      string
 	Title   string
 	Address string
+	Group   string
 }
 
 type HostLister interface {
@@ -105,6 +106,12 @@ type Backend interface {
 	Remove(ctx context.Context, args tools.SFTPRemoveArgs) error
 }
 
+// A desktop terminal can change while the user is considering a request.
+// Bind the destination before approval and recheck it in the returned write.
+type terminalSendPlanner interface {
+	PrepareSend(context.Context, tools.TerminalSendArgs) (label string, write func() (int, error), err error)
+}
+
 // Request is what the user is asked to approve.
 type Request struct {
 	Tool         string
@@ -141,21 +148,27 @@ const (
 
 // Gate decides and runs tool calls.
 type Gate struct {
+	// Settings binds local settings to the caller's window and approval UI.
+	Settings func(context.Context, string, []byte) Result
 	// NotesEnabled makes the note tools reachable through a backend that
 	// implements NotesBackend: the in-app agent and the external servers that
 	// offer the library.
 	NotesEnabled bool
+	// WebEnabled is reserved for the in-app agent's native computer. External
+	// MCP callers never receive this capability.
+	WebEnabled bool
 	// NotesWriteFullAccess refuses note_edit outside ModeAllowAll. The external
 	// doors set it; the in-app agent leaves it false because its edits follow
 	// the user's explicit request, not the MCP access level.
 	NotesWriteFullAccess bool
 	// HostManageEnabled makes the host catalog tools reachable through a
-	// backend that implements HostManageBackend. Only the window-free server
-	// sets it.
+	// backend that implements HostManageBackend. The window-free server and the
+	// in-app agent set it.
 	HostManageEnabled bool
 	// HostWriteFullAccess refuses both host catalog tools outside ModeAllowAll.
-	// It is set wherever HostManageEnabled is, so reading the whole catalog is
-	// no more available than changing it.
+	// The window-free server sets it, so reading the whole catalog is no more
+	// available than changing it; the in-app agent leaves it false and asks the
+	// user before each edit.
 	HostWriteFullAccess bool
 	// ForwardManageEnabled makes the saved port forward tools reachable through
 	// a backend that implements ForwardManageBackend. Only the window-free server
@@ -165,8 +178,13 @@ type Gate struct {
 	// It is set wherever ForwardManageEnabled is, so reading the saved forwards
 	// is no more available than changing them.
 	ForwardWriteFullAccess bool
-	Backend                Backend
-	Policy                 risk.Policy
+	// SessionReconnectEnabled reports that this server offers session_reconnect
+	// for ended desktop SSH sessions (the desktop HTTP MCP server sets it).
+	SessionReconnectEnabled bool
+	Backend                 Backend
+	// CommandBlocklist supplies the live policy for external MCP calls.
+	CommandBlocklist func() CommandBlocklist
+	Policy           risk.Policy
 	// Scope, when set, is the AutoUpTo of Policy that the user can change while
 	// the request runs: each decision reads it, so a change applies from the
 	// next action on. An approval already asked stays asked.
@@ -276,8 +294,20 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 	if g.Mode == ModeObserve && spec.Kind != tools.Read {
 		return Result{Text: "this connection is read-only: " + name + " is not allowed", IsError: true, Denied: true}
 	}
+	if tools.IsRawTerminalTool(name) && g.CommandBlocklist != nil && g.CommandBlocklist().Enabled() {
+		return Result{Text: ErrRawTerminalInputBlocked.Error(), IsError: true, Denied: true}
+	}
+	if name == tools.NameSettingsSearch || name == tools.NameSettingsSet {
+		if g.Settings == nil {
+			return Result{Text: "settings unavailable", IsError: true, Denied: true}
+		}
+		return g.Settings(ctx, name, raw)
+	}
 	if name == tools.NameNoteQuery || name == tools.NameNoteEdit {
 		return g.runNotesTool(ctx, name, raw)
+	}
+	if name == tools.NameWebSearch || name == tools.NameWebFetch {
+		return g.runWebTool(ctx, name, raw)
 	}
 	if name == tools.NameHostQuery || name == tools.NameHostEdit {
 		return g.runHostManageTool(ctx, name, raw)
@@ -306,7 +336,8 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 	}
 	switch name {
 	case tools.NameListHosts:
-		if _, err := tools.DecodeListHosts(raw); err != nil {
+		args, err := tools.DecodeListHosts(raw)
+		if err != nil {
 			return failure(err)
 		}
 		if g.Target != nil {
@@ -320,7 +351,8 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 		if err != nil {
 			return failure(err)
 		}
-		return Result{Text: formatHosts(hosts)}
+		hosts = filterHosts(hosts, args.Group)
+		return Result{Text: formatHosts(hosts, args.Group)}
 	case tools.NameListSessions:
 		if _, err := tools.DecodeListSessions(raw); err != nil {
 			return failure(err)
@@ -436,7 +468,7 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 			return failure(err)
 		}
 		assessment := risk.Classify(args.Command)
-		if denied := g.ask(ctx, name, tools.Exec, args.Session, args.Command, assessment); denied != nil {
+		if denied := g.askCommand(ctx, name, args.Session, args.Command, args.Command, assessment); denied != nil {
 			return *denied
 		}
 		args.RetainOutput = g.Outputs != nil && owner != ""
@@ -444,7 +476,7 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 		if err != nil {
 			return failure(err)
 		}
-		text := formatExec(result)
+		text := g.formatExec(result)
 		var outputID string
 		if args.RetainOutput && result.Truncated && ctx.Err() == nil {
 			if result.RetainLost {
@@ -504,10 +536,18 @@ func (g Gate) Run(ctx context.Context, name string, raw []byte) Result {
 		} else {
 			assessment.Reasons = append(assessment.Reasons, rawInputReason)
 		}
-		if denied := g.ask(ctx, name, tools.Exec, args.Session, tools.TerminalSendSummary(args), assessment); denied != nil {
+		request := Request{Tool: name, Kind: tools.Exec, Session: args.Session, Summary: tools.TerminalSendSummary(args), Assessment: assessment}
+		write := func() (int, error) { return g.Backend.Send(ctx, args) }
+		if planner, ok := g.Backend.(terminalSendPlanner); ok {
+			request.SessionLabel, write, err = planner.PrepareSend(ctx, args)
+			if err != nil {
+				return failure(err)
+			}
+		}
+		if denied := g.AuthorizeAction(ctx, request); denied != nil {
 			return *denied
 		}
-		sent, err := g.Backend.Send(ctx, args)
+		sent, err := write()
 		if err != nil {
 			return failure(err)
 		}
@@ -645,7 +685,7 @@ func (g Gate) execMany(ctx context.Context, name string, args tools.TerminalExec
 		}
 	}
 	summary := fmt.Sprintf("on %d sessions (%s): %s", len(args.Sessions), strings.Join(targets, ", "), args.Command)
-	if denied := g.ask(ctx, name, tools.Exec, args.Sessions[0], summary, assessment, args.Sessions[1:]...); denied != nil {
+	if denied := g.askCommand(ctx, name, args.Sessions[0], args.Command, summary, assessment, args.Sessions[1:]...); denied != nil {
 		return *denied
 	}
 	if g.Target != nil {
@@ -698,7 +738,7 @@ func (g Gate) execMany(ctx context.Context, name string, args tools.TerminalExec
 		if outcomes[index].result.TimedOut || outcomes[index].result.SessionEnded {
 			failed++
 		}
-		text.WriteString(formatExec(outcomes[index].result))
+		text.WriteString(g.formatExec(outcomes[index].result))
 	}
 	return Result{Text: text.String(), IsError: failed == len(args.Sessions)}
 }
@@ -794,10 +834,13 @@ func (g Gate) sessionLabel(id string) string {
 	if info.Address == "" {
 		return info.Title
 	}
-	return info.Title + " · " + info.Address
+	return info.Title + " (" + info.Address + ")"
 }
 
-func failure(err error) Result { return Result{Text: err.Error(), IsError: true} }
+func failure(err error) Result {
+	denied := errors.Is(err, ErrCommandBlocked) || errors.Is(err, ErrInvalidCommandBlocklist) || errors.Is(err, ErrRawTerminalInputBlocked)
+	return Result{Text: err.Error(), IsError: true, Denied: denied}
+}
 
 func joinReasons(a risk.Assessment) string {
 	if len(a.Reasons) == 0 {
@@ -863,13 +906,51 @@ func (s SessionInfo) TabNumberMetadata() string {
 	return fmt.Sprintf(" [visible_tab_number=%q session_id=%q]", s.TabNumber, s.ID)
 }
 
-func formatHosts(hosts []HostInfo) string {
+func filterHosts(hosts []HostInfo, group *string) []HostInfo {
+	if group == nil {
+		return hosts
+	}
+	filtered := make([]HostInfo, 0, len(hosts))
+	for _, host := range hosts {
+		if hostGroupMatches(host.Group, *group) {
+			filtered = append(filtered, host)
+		}
+	}
+	return filtered
+}
+
+func hostGroupMatches(hostGroup, filter string) bool {
+	if filter == "" {
+		return strings.TrimSpace(hostGroup) == ""
+	}
+	normalized := hostGroup
+	if strings.Contains(normalized, "/") {
+		var segments []string
+		for _, segment := range strings.Split(normalized, "/") {
+			if segment = strings.TrimSpace(segment); segment != "" {
+				segments = append(segments, segment)
+			}
+		}
+		normalized = strings.Join(segments, "/")
+	} else {
+		normalized = strings.TrimSpace(normalized)
+	}
+	return normalized == filter || strings.HasPrefix(normalized, filter+"/")
+}
+
+func formatHosts(hosts []HostInfo, group *string) string {
 	if len(hosts) == 0 {
+		if group != nil {
+			if *group == "" {
+				return "no ungrouped hosts are open to agents"
+			}
+			return fmt.Sprintf("no hosts in group %q are open to agents", *group)
+		}
 		return "no hosts are open to agents"
 	}
 	var output strings.Builder
 	for _, host := range hosts {
-		fmt.Fprintf(&output, "%s: %s %s\n", host.ID, host.Title, host.Address)
+		fmt.Fprintf(&output, "%s: %s %s group=%q\n", host.ID, host.Title, host.Address, host.Group)
 	}
 	return strings.TrimRight(output.String(), "\n")
 }
@@ -889,7 +970,7 @@ func formatEntries(entries []FileEntry) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func formatExec(r ExecResult) string {
+func (g Gate) formatExec(r ExecResult) string {
 	var b strings.Builder
 	b.WriteString(r.Output)
 	if r.Output != "" && !strings.HasSuffix(r.Output, "\n") {
@@ -899,9 +980,17 @@ func formatExec(r ExecResult) string {
 	case r.TimedOut:
 		b.WriteString("[timed out; the command may still be running on the host]")
 	case r.SessionEnded && r.ShellExitCode >= 0:
-		fmt.Fprintf(&b, "[the user's shell exited with status %d before the command finished, and the terminal session has ended. The command runs in that interactive shell, so exit, exec or set -e in it ends the session. Nothing more can run there until the user reconnects]", r.ShellExitCode)
+		if g.SessionReconnectEnabled {
+			fmt.Fprintf(&b, "[the user's shell exited with status %d before the command finished, and the terminal session has ended. The command runs in that interactive shell, so exit, exec or set -e in it ends the session; wrap scripts that need them in bash -c. Call session_reconnect with this session_id if the host is authorized for MCP agents, or have the user reconnect]", r.ShellExitCode)
+		} else {
+			fmt.Fprintf(&b, "[the user's shell exited with status %d before the command finished, and the terminal session has ended. The command runs in that interactive shell, so exit, exec or set -e in it ends the session. Nothing more can run there until the user reconnects]", r.ShellExitCode)
+		}
 	case r.SessionEnded:
-		b.WriteString("[the terminal session ended before the command finished: the connection closed or the shell exited. Nothing more can run there until the user reconnects]")
+		if g.SessionReconnectEnabled {
+			b.WriteString("[the terminal session ended before the command finished: the connection closed or the shell exited. Call session_reconnect with this session_id if the host is authorized for MCP agents, or have the user reconnect]")
+		} else {
+			b.WriteString("[the terminal session ended before the command finished: the connection closed or the shell exited. Nothing more can run there until the user reconnects]")
+		}
 	case r.ExitCode < 0 && r.Truncated:
 		b.WriteString("[output truncated] [exit status unknown: the command returned to the prompt]")
 	case r.ExitCode < 0:

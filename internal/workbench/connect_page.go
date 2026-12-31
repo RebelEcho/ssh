@@ -8,6 +8,7 @@ import (
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/style"
 	"github.com/vivaui/viva/ui"
 	"motty/internal/desktop/rdp"
 	"motty/internal/sshconn"
@@ -20,6 +21,10 @@ var hitConnLegacyTLS = tree.ID(connHits, "conn-legacy-tls")
 // hitConnStandardSecurity is the failure page's action that allows Standard
 // RDP Security for a host whose server offers nothing else, and dials again.
 var hitConnStandardSecurity = tree.ID(connHits, "conn-standard-security")
+
+// hitConnCompatibleAlgorithms is the failure page's action that switches the
+// host whose negotiation failed to the compatibility algorithms and dials again.
+var hitConnCompatibleAlgorithms = tree.ID(connHits, "conn-compatible-algorithms")
 
 // A connection goes through four stages. The page shown while it is made keeps
 // one row for each, so the user always sees where it is, what it is waiting
@@ -123,6 +128,68 @@ func (state *State) offersStandardSecurityRetry(session *Session) bool {
 		errors.Is(session.err, rdp.ErrStandardSecurityOnly)
 }
 
+// compatibleRetryHost is where in state.hosts the host that failed to
+// negotiate and that the compatibility algorithms can reach sits. It is the
+// host itself, or the jump host that failed on the way to it. ok is false when
+// the failure is not a negotiation mismatch the compatibility offer resolves,
+// or when that host already uses its own algorithm choice: default is the only
+// mode the retry may widen, so a customized list is not silently replaced.
+func (state *State) compatibleRetryHost(session *Session) (index int, ok bool) {
+	if !session.failed() || !session.host.isSSH() || !sshconn.CompatibleWouldAgree(session.err) {
+		return -1, false
+	}
+	if session.role == sshconn.EndpointProxyJump {
+		chain, valid := state.hostCatalog.proxyChainFor(session.host)
+		if !valid {
+			return -1, false
+		}
+		for _, jump := range chain {
+			if jump.Address != session.endpoint.Host || jump.Port != session.endpoint.Port {
+				continue
+			}
+			if jump.algoMode() != algoDefault {
+				return -1, false
+			}
+			index = state.hostIndex(jump.ID)
+			return index, index >= 0
+		}
+		return -1, false
+	}
+	if session.host.algoMode() != algoDefault {
+		return -1, false
+	}
+	return state.hostIndex(session.HostID), true
+}
+
+// retryWithCompatibleAlgorithms allows the compatibility algorithm offer for
+// the host that failed to negotiate and dials it again. The choice is saved
+// with that host, so a later connection does not have to fail before it is
+// offered.
+func (state *State) retryWithCompatibleAlgorithms(session *Session) {
+	index, ok := state.compatibleRetryHost(session)
+	if !ok {
+		return
+	}
+	if index >= 0 {
+		previous, updated := state.hosts[index], state.hosts[index]
+		updated.Algo = &hostAlgo{mode: algoCompatible}
+		state.replaceHost(index, previous, updated)
+		state.save()
+		state.hostDataChanged()
+	} else {
+		session.host.Algo = &hostAlgo{mode: algoCompatible}
+	}
+	state.reconnect(session)
+}
+
+// offersCompatibleAlgorithmsRetry reports whether a failed SSH connection is
+// one the compatibility algorithms may reach and the host has not already
+// chosen them.
+func (state *State) offersCompatibleAlgorithmsRetry(session *Session) bool {
+	_, ok := state.compatibleRetryHost(session)
+	return ok
+}
+
 // stepOf is how row stage looks for a session.
 func (session *Session) stepOf(stage int) stepState {
 	failedAt := session.stage
@@ -154,6 +221,11 @@ func (state *State) showsProgress(session *Session) bool {
 	if t == nil || session.showLog || t.live {
 		return t != nil && !session.showLog && session.reconnectPending
 	}
+	// A shared connection still has to open a shell, but once it does the
+	// terminal can take input without waiting for the shell's first output.
+	if session.shared && t.shell != nil && session.quietOK() {
+		return false
+	}
 	if session.isLocal() && session.quietOK() {
 		return false // a shell on this machine starts at once: there is nothing to show progress of
 	}
@@ -163,7 +235,7 @@ func (state *State) showsProgress(session *Session) bool {
 	return t.shell == nil || state.now()-t.shellOpened < shellGrace
 }
 
-// quietOK reports whether a session in a split may stay on its terminal. A
+// quietOK reports whether a session may stay on its terminal. A
 // connection that is waiting for the user (a host key, a password, a passphrase)
 // or that failed needs its page to say so.
 func (session *Session) quietOK() bool {
@@ -183,7 +255,7 @@ func (state *State) describe(session *Session) {
 	if session.role == sshconn.EndpointProxyJump && session.endpoint.Host != "" {
 		jump = formatEndpoint(session.endpoint)
 		if session.jumpPath != "" {
-			jump += " · " + session.jumpPath
+			jump += " (" + session.jumpPath + ")"
 		}
 	}
 	session.elapsed = "" // rebuilt by the next paint, in this language
@@ -222,7 +294,7 @@ func (state *State) describe(session *Session) {
 	if session.reconnectAttempt > 0 && !session.reconnectPending && session.phase != sshconn.PhaseConnected {
 		retrying := fmt.Sprintf(m.ConnReconnectTryingFmt, session.reconnectAttempt)
 		if session.details[stageConnect] != "" {
-			retrying += " · " + session.details[stageConnect]
+			retrying += " (" + session.details[stageConnect] + ")"
 		}
 		session.details[stageConnect] = retrying
 	}
@@ -251,6 +323,8 @@ func (state *State) describe(session *Session) {
 	switch key := session.hostKey; {
 	case session.phase == sshconn.PhaseHostKeyPrompt:
 		session.details[stageHostKey] = fmt.Sprintf(m.ConnDetailKeyAskFmt, key.Type, key.Fingerprint)
+	case key.AutoTrusted && key.Fingerprint != "":
+		session.details[stageHostKey] = fmt.Sprintf(m.ConnDetailAutoTrustedFmt, key.Type, key.Fingerprint)
 	case key.Fingerprint != "" && session.stage > stageHostKey:
 		session.details[stageHostKey] = key.Type + " " + key.Fingerprint
 	case session.stage > stageHostKey:
@@ -294,7 +368,7 @@ func (state *State) failureLine(session *Session) string {
 	case err == nil:
 		return ""
 	case session.shellFailed:
-		return fmt.Sprintf(m.ConnShellFailedFmt, err)
+		return state.shellFailureLine(err)
 	case errors.Is(err, sshconn.ErrHostKeyChanged):
 		return m.ConnChangedShort
 	case errors.Is(err, sshconn.ErrHostKeyRejected):
@@ -309,6 +383,14 @@ func (state *State) failureLine(session *Session) string {
 		return m.ConnAuthFailed
 	case errors.Is(err, rdp.ErrStandardSecurityOnly) && !session.host.TLSOnly:
 		return m.ConnStandardSecurityOnly
+	case errors.Is(err, rdp.ErrSessionEnded):
+		return m.ConnSessionEnded
+	}
+	if summary, hint := state.algorithmFailure(err, session.role, session.endpoint); summary != "" {
+		if hint != "" {
+			return summary + " " + hint
+		}
+		return summary
 	}
 	// The page and the desktop overlay both say what ended; this is only why,
 	// so it is the error as the system reported it, with no second "failed".
@@ -403,24 +485,37 @@ type sessionPaneUI struct {
 // declareSessionPane declares a session the terminal control does not show: its
 // connection, restored or desktop body, in the pane's container.
 func (state *State) declareSessionPane(session *Session, bounds gfx.Rect) {
-	state.declareSessionPaneBody(session, bounds)
-	if state.paneInSplit(session.ID) && (session.restored || state.showsProgress(session) || session.desk != nil && session.desk.chromeless && !session.desk.fullscreen) {
-		ui.Row().Absolute().Top(0).Right(termPadX).Height(infoBarHeight).Items(ui.Center).Children(func() {
-			state.declareSessionMaximizeButton(session)
-			state.declarePaneBarClose(session)
-		})
-	}
-}
-
-func (state *State) declareSessionPaneBody(session *Session, bounds gfx.Rect) {
+	inSplit := state.paneInSplit(session.ID)
+	showSwitch := false
 	switch {
 	case session.restored:
 		state.declareRestoredSessionBody(session, bounds)
+		showSwitch = true
 	case state.showsProgress(session):
 		state.declareConnectionBody(session, bounds)
+		// A connecting terminal alone in its tab can use the rail's button.
+		showSwitch = inSplit || session.desk != nil || !state.toolbarVisible(toolbarTerminal, hitSwitchConnection)
 	case session.desk != nil:
 		state.declareDesktopBody(session, bounds)
+		// Only the split controls belong over a picture without its own bar.
+		if !session.desk.chromeless || session.desk.fullscreen {
+			return
+		}
+	default:
+		return
 	}
+	if !inSplit && !showSwitch {
+		return
+	}
+	ui.Row().Absolute().Top(0).Right(termPadX).Height(infoBarHeight).Items(ui.Center).Children(func() {
+		if showSwitch {
+			state.declareSwitchConnectionButton(hitPaneSwitchConnectionList.At(int(session.ID))).MarginSides(0, 0, 0, 6)
+		}
+		if inSplit {
+			state.declareSessionMaximizeButton(session)
+			state.declarePaneBarClose(session)
+		}
+	})
 }
 
 // paintSessionPaneDetails paints what a session pane's declaration left by hand:
@@ -546,19 +641,26 @@ func (state *State) declareConnectionBody(session *Session, frame gfx.Rect) {
 	reasonEdge, reasonTint := pal.danger, pal.danger
 	reasonEdge.Alpha, reasonTint.Alpha = 0.35, 0.12
 
-	// Generous buttons when the card has room for them; the row shrinks them
-	// when it must, as it does for the four buttons of a pending reconnect.
+	// Generous buttons when the card has room for them; the compact footer and
+	// the row of a pending reconnect use the smaller sizes.
+	buttonSize := style.SizeMedium
+	switch {
+	case footerHeight < 52:
+		buttonSize = style.SizeXSmall
+	case footerHeight < 64 || session.reconnectPending:
+		buttonSize = style.SizeSmall
+	}
 	addButton := func(id gfx.ID, label string, variant components.ButtonVariant) {
-		button := ui.Button(label).Hit(state.paneIdentity(session, id), label).Shrink(1)
-		switch {
-		case footerHeight < 52:
+		button := ui.Button(label).Hit(state.paneIdentity(session, id), label)
+		switch buttonSize {
+		case style.SizeXSmall:
 			button = button.XSmall()
-		case footerHeight < 64 || session.reconnectPending:
+		case style.SizeSmall:
 			button = button.Small()
 		}
 		button.Variant(variant)
 	}
-	ui.Column().Fill().Background(pal.workspace).Items(ui.Center).Children(func() {
+	ui.Column().Fill().Background(state.wallpaperSurface(pal.workspace)).Items(ui.Center).Children(func() {
 		ui.Spacer().Grow(0.42)
 		// The card is a stack so its edge is a layer of its own: a border drawn by
 		// the content column would take a pixel from the layout.
@@ -647,34 +749,47 @@ func (state *State) declareConnectionBody(session *Session, frame gfx.Rect) {
 				if len(reason) > 0 {
 					footerTop += 6
 				}
-				ui.Stack().Height(footerHeight).Shrink(0).MarginSides(footerTop, 0, 0, 0).Children(func() {
+				buttonHeight, _, _, _ := style.ButtonGeometry(ui.PageTheme().Metrics, buttonSize)
+				footerPad := max((footerHeight-1-buttonHeight)/2, 0)
+				// Buttons keep their labels' width; a narrow card wraps them onto
+				// another line rather than squeezing labels out of the button
+				// (#3772). The status text takes whatever room is left and elides.
+				ui.Column().Shrink(0).MinHeight(footerHeight).MarginSides(footerTop, 0, 0, 0).Children(func() {
 					ui.Column().Height(1).Background(pal.line)
-					ui.Row().Fill().Items(ui.Center).Gap(state.theme.Metrics.GapItem).Children(func() {
-						ui.Text(footerText).FontSize(metrics.FontSizeS).Color(pal.muted).Ellipsis().Grow(1)
-						addButton(hitConnLog, m.ConnShowLog, components.ButtonGhost)
-						if session.reconnectPending {
-							addButton(hitConnExport, m.ConnExportLog, components.ButtonGhost)
-						}
-						addButton(hitConnClose, m.ConnClose, components.ButtonDefault)
-						if session.host.Protocol == protocolADB {
-							addButton(hitConnMirror, m.Tools.ADBMirror, components.ButtonDefault)
-						}
-						if failed && canForgetServerIdentity(session) {
-							addButton(hitConnForget, m.HostKeyForget, components.ButtonDefault)
-						}
-						if session.reconnectPending {
-							addButton(hitConnCancelReconnect, m.ConnCancelReconnect, components.ButtonPrimary)
-						} else if failed && state.canReconnect(session) {
-							if state.offersStandardSecurityRetry(session) {
-								addButton(hitConnStandardSecurity, m.ConnStandardSecurity, components.ButtonPrimary)
-								addButton(hitConnRetry, m.ConnRetry, components.ButtonDefault)
-							} else if state.offersLegacyTLSRetry(session) {
-								addButton(hitConnLegacyTLS, m.ConnLegacyTLS, components.ButtonPrimary)
-								addButton(hitConnRetry, m.ConnRetry, components.ButtonDefault)
-							} else {
-								addButton(hitConnRetry, m.ConnRetry, components.ButtonPrimary)
+					ui.Row().FillWidth().Grow(1).PadY(footerPad).Items(ui.Center).Children(func() {
+						ui.Flow().FillWidth().Items(ui.Center).Justify(ui.End).Gap(state.theme.Metrics.GapItem).LineGap(4).Children(func() {
+							ui.Text(footerText).FontSize(metrics.FontSizeS).Color(pal.muted).Ellipsis().Basis(0).Grow(1).Shrink(1).MinWidth(0)
+							if source, ok := session.conn.(connectionTimer); ok && len(source.ConnectionTimings()) > 0 {
+								addButton(hitConnectionTimings, m.ConnectionTimings.Title, components.ButtonGhost)
 							}
-						}
+							addButton(hitConnLog, m.ConnShowLog, components.ButtonGhost)
+							if session.reconnectPending {
+								addButton(hitConnExport, m.ConnExportLog, components.ButtonGhost)
+							}
+							addButton(hitConnClose, m.ConnClose, components.ButtonDefault)
+							if session.host.Protocol == protocolADB {
+								addButton(hitConnMirror, m.Tools.ADBMirror, components.ButtonDefault)
+							}
+							if failed && canForgetServerIdentity(session) {
+								addButton(hitConnForget, m.HostKeyForget, components.ButtonDefault)
+							}
+							if session.reconnectPending {
+								addButton(hitConnCancelReconnect, m.ConnCancelReconnect, components.ButtonPrimary)
+							} else if failed && state.canReconnect(session) {
+								if state.offersStandardSecurityRetry(session) {
+									addButton(hitConnStandardSecurity, m.ConnStandardSecurity, components.ButtonPrimary)
+									addButton(hitConnRetry, m.ConnRetry, components.ButtonDefault)
+								} else if state.offersLegacyTLSRetry(session) {
+									addButton(hitConnLegacyTLS, m.ConnLegacyTLS, components.ButtonPrimary)
+									addButton(hitConnRetry, m.ConnRetry, components.ButtonDefault)
+								} else if state.offersCompatibleAlgorithmsRetry(session) {
+									addButton(hitConnCompatibleAlgorithms, m.ConnCompatibleAlgorithms, components.ButtonPrimary)
+									addButton(hitConnRetry, m.ConnRetry, components.ButtonDefault)
+								} else {
+									addButton(hitConnRetry, m.ConnRetry, components.ButtonPrimary)
+								}
+							}
+						})
 					})
 				})
 			})
@@ -899,9 +1014,12 @@ func (state *State) declareRestoredSessionBody(session *Session, area gfx.Rect) 
 	labelMax := max(area.Width-avatarSize-48, 120)
 	title := elide(canvas, session.Title, 18, gfx.WeightSemibold, labelMax)
 	address := elide(canvas, session.Address, metrics.FontSizeS, gfx.WeightRegular, labelMax)
-	body := messages.SessionRestoredBody
+	heading, body := messages.SessionRestoredTitle, messages.SessionRestoredBody
 	if session.restoreNote != "" {
 		body = session.restoreNote
+	}
+	if session.usernameAsked {
+		heading = messages.SSHUsernameNeededTitle
 	}
 	textWidth := min(max(area.Width-64, 200), 440)
 	lines := canvas.WrapLines(state.wrapped[:0], body, metrics.FontSizeM, gfx.WeightRegular, textWidth, 3)
@@ -915,7 +1033,7 @@ func (state *State) declareRestoredSessionBody(session *Session, area gfx.Rect) 
 		ui.Button(label).Hit(state.paneIdentity(session, id), label).MinWidth(96).Variant(variant)
 	}
 
-	ui.Column().Fill().Background(pal.workspace).PadSides(max(24, area.Height*0.34), 0, 0, 0).Items(ui.Center).Children(func() {
+	ui.Column().Fill().Background(state.wallpaperSurface(pal.workspace)).PadSides(max(24, area.Height*0.34), 0, 0, 0).Items(ui.Center).Children(func() {
 		ui.Row().Gap(16).Items(ui.Center).Children(func() {
 			s.avatar = ui.Slot().Size(avatarSize, avatarSize)
 			ui.Column().Children(func() {
@@ -924,7 +1042,7 @@ func (state *State) declareRestoredSessionBody(session *Session, area gfx.Rect) 
 			})
 		})
 		ui.Column().Width(textWidth).MarginSides(28, 0, 0, 0).Children(func() {
-			ui.Text(messages.SessionRestoredTitle).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(pal.text).TextCenter().MarginSides(0, 0, 4, 0)
+			ui.Text(heading).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(pal.text).TextCenter().MarginSides(0, 0, 4, 0)
 			for _, line := range lines {
 				ui.Text(line).Color(pal.muted).TextCenter()
 			}
@@ -982,6 +1100,8 @@ func (state *State) clickConnection(id gfx.ID) {
 		return
 	}
 	switch id {
+	case hitConnectionTimings:
+		state.openConnectionTimings(session)
 	case hitConnLog:
 		session.showLog = true
 	case hitConnProgress:
@@ -1004,6 +1124,10 @@ func (state *State) clickConnection(id gfx.ID) {
 	case hitConnStandardSecurity:
 		if state.canReconnect(session) {
 			state.retryWithStandardSecurity(session)
+		}
+	case hitConnCompatibleAlgorithms:
+		if state.canReconnect(session) {
+			state.retryWithCompatibleAlgorithms(session)
 		}
 	case hitConnForget:
 		state.forgetServerIdentity(session)

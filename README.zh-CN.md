@@ -1,5 +1,5 @@
 <div align="center">
-  <p><a href="README.md">English</a> | 简体中文 | <a href="README.ja.md">日本語</a></p>
+  <p><a href="README.md">English</a> | 简体中文 | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a></p>
 
   <p>
     <a href="assets/readme-hero.png"><img src="assets/readme-hero.png" width="900" alt="Motty 里的真实会话：SFTP 面板、正在跟随部署日志的 shell，以及 AI 助手的回答" /></a>
@@ -9,6 +9,7 @@
 
 Motty 是一个桌面 SSH 客户端。终端、SFTP 面板、端口转发、远程桌面和 AI 助手
 放在同一个窗口里，一次会话既不用另开文件工具，也不用开浏览器标签页看屏幕。
+浏览器版也可以跑在 Docker 镜像里，适合 NAS、无头服务器，或不想装桌面应用的机器。
 
 完整文档在 <https://github.com/RebelEcho/ssh/zh/docs>；本文件讲项目本身、安装包和怎么构建。
 
@@ -85,7 +86,7 @@ Motty 是一个桌面 SSH 客户端。终端、SFTP 面板、端口转发、远�
       回环地址时，还可以借一台 SSH 主机穿过去。</p>
     </td>
     <td width="50%" valign="top">
-      <p><strong>隧道看得见。</strong>本地、远程、SOCKS5 和 HTTP CONNECT 规则默认只绑定
+      <p><strong>隧道看得见。</strong>本地、远程、SOCKS5、HTTP CONNECT 和远程 SOCKS5 规则默认只绑定
       回环地址（监听地址按设备单独设置），显式保存、显式启动；隧道随拥有它的 SSH 标签页一起停止。</p>
     </td>
   </tr>
@@ -94,7 +95,8 @@ Motty 是一个桌面 SSH 客户端。终端、SFTP 面板、端口转发、远�
 **键盘优先。**标签、分屏、SFTP、转发和助手都是命令面板里的命令，鼠标是可选项。
 **对边界说实话：**[docs/remote-desktop.md](docs/remote-desktop.md) 列出 VNC 和
 RDP 目前做不到什么，发布说明也会写清楚哪些平台在真实硬件上验证过。
-**不往外发数据：**没有统计上报，更新检查默认关闭，打开后只访问 GitHub Releases。
+**没有统计上报。**桌面版默认会访问 `dl.motty.page` 检查更新。
+你可以在「设置 > 关于」中关闭「自动检查」。
 
 ## 安装
 
@@ -104,14 +106,38 @@ RDP 目前做不到什么，发布说明也会写清楚哪些平台在真实硬�
 | --- | --- |
 | macOS（arm64、amd64） | `.dmg`、`.zip` |
 | Windows（amd64、arm64） | 安装程序、便携版 zip（数据保存在 `motty.exe` 旁的 `motty-data`） |
-| Linux（amd64、arm64） | `.deb`、`.rpm`、`.tar.gz` |
+| Linux（amd64、arm64） | `.deb`、`.rpm`、`.tar.gz`、`.AppImage` |
+| Docker（amd64、arm64） | 浏览器版：`t8y2/motty-web`、`ghcr.io/t8y2/motty`（见 [Docker](#docker)） |
 
 Windows 安装包需要 Windows 8 或 Windows Server 2012 及更高版本；本地终端需要 Windows 10 1809 及更高版本。
 
 macOS 包在发布带证书时签名并公证，Windows 包在配置证书时签名；Linux 包不签名。
-AUR 和 `.AppImage` 暂不提供。
+AUR 暂不提供。
 
-也可以用包管理器安装：
+### Docker
+
+浏览器版可以运行在容器里，由容器在 8090 端口提供页面，适合 NAS、无头服务器，
+或不想装桌面应用的机器。镜像同时发布 `linux/amd64` 和 `linux/arm64`：Docker Hub
+上是 `t8y2/motty-web`，GitHub Container Registry 上是 `ghcr.io/t8y2/motty`。
+
+```sh
+docker run -d --name motty \
+  -p 8090:8090 \
+  -e 'MOTTY_PASSWORD=change-me' \
+  -v motty-data:/data \
+  t8y2/motty-web:latest
+```
+
+打开 `http://localhost:8090`，登录后即可在浏览器中使用工作台。容器保存的
+所有数据都在 `/data` 卷里。对外提供前请在前面加 TLS，并设置
+`MOTTY_SECURE_COOKIES=1`。Docker Compose 示例、参数和限制见
+[Docker](https://motty.page/zh/docs/guides/docker)。
+
+用 Docker Compose 时，password要写成映射形式；列表写法
+`- MOTTY_PASSWORD='change-me'` 里的引号会算进值里。把宿主机目录挂到
+`/data` 时，目录属主需为镜像运行使用的 uid 1000（`chown -R 1000:1000`）。
+
+### 包管理器
 
 ```sh
 brew install --cask motty
@@ -122,25 +148,6 @@ cask 安装的是已公证的磁盘映像，并标记为自行更新，安装后
 Windows 便携版在有签名更新时也可原地升级，并保留 `motty-data`。旧版便携版需要先手动
 替换一次 ZIP 中的 `motty.exe` 才能使用应用内更新。Scoop 安装的也是便携版，但其版本
 目录由 Scoop 管理：`motty-data` 会在版本间保留，升级走 `scoop update motty`。
-
-### Docker
-
-浏览器版可以运行在容器里，由容器在 8090 端口提供页面。镜像同时发布
-`linux/amd64` 和 `linux/arm64`：Docker Hub 上是 `t8y2/motty-web`，GitHub
-Container Registry 上是 `ghcr.io/t8y2/motty`。
-
-```sh
-docker run -d --name motty \
-  -p 8090:8090 \
-  -e MOTTY_PASSWORD='change-me' \
-  -v motty-data:/data \
-  t8y2/motty-web:latest
-```
-
-打开 `http://localhost:8090`，登录后即可在浏览器中使用工作台。容器保存的
-所有数据都在 `/data` 卷里。对外提供前请在前面加 TLS，并设置
-`MOTTY_SECURE_COOKIES=1`。参数和限制见
-[Docker](https://motty.page/zh/docs/guides/docker)。
 
 ## 快速开始
 
@@ -169,6 +176,16 @@ PowerShell 里输入 `wsl`：只有 Motty 自己启动的 Shell 才能上报所�
 例如 `motty --reuse-window --dir "项目 A"`。首次启动时会照常打开窗口。
 添加 `--command "adb devices"` 会在 Shell 就绪后像用户输入一样执行这一行命令，
 执行完仍保留交互 Shell；该命令只对本终端生效，并替代 Shell 已保存的启动命令。
+
+外部启动器可添加 `--interactive-only` 让会话只保留交互 Shell、不发送后台探测，添加
+`--idle-keepalive 1m` 在确认 Shell 提示符空闲后按协议发送空闲探测（SSH 为 NUL）。间隔
+支持 1 秒到 24 小时；两个选项都只作用于本次启动打开的会话，也可与 SecureCRT
+`/SSH2 ...` 命令行一起使用。链接或 SecureCRT `/PASSWORD` 携带的一次性密码会直接使用，
+不先尝试密钥或 agent。
+
+如果堡垒机允许额外的 SFTP 通道，可在「仅交互会话」下勾选「允许 SFTP」，或用
+`--interactive-only=sftp` 启动（也支持 SecureCRT）。手动打开文件时只在当前连接上请求 SFTP，
+不发送探测命令，也不回退到 SCP。单通道堡垒机请保持关闭，以免断线。
 
 | 操作 | macOS | Windows / Linux |
 | --- | --- | --- |
@@ -227,11 +244,11 @@ win32-input-mode。连字在固定网格内按单元格整形。标签可以重�
 agent，用 `ssh-add` 载入密钥，并在窗口里显示 PIN 或口令提示；密钥列表会把它标为
 「安全密钥」。要求与限制见 [安全密钥](docs/security-keys.md)。
 
-主机可以分组、打标签、搜索，也可以从 OpenSSH config、PuTTY、Xshell、MobaXterm、
-WindTerm、Electerm、Netcatty、SecureCRT、FinalShell、Xterminal、XPipe、Tabby、WinSCP、Remote Desktop Manager、UniTerm 导入。TOTP/HOTP 种子可以存入保险库并自动填充。密码和私钥口令
+主机可以分组、打标签、搜索，也可以从 OpenSSH config、PuTTY、Xshell、Xftp、MobaXterm、
+WindTerm、Electerm、Netcatty、SecureCRT、FinalShell、Xterminal、XPipe、Tabby、WinSCP、Remote Desktop Manager、UniTerm、mRemoteNG 导入。TOTP/HOTP 种子可以存入保险库并自动填充。密码和私钥口令
 进入 AES-256-GCM 保险库，跟随各自的主机；密钥放在系统密钥存储，没有时（以及便携版）放在保险库旁的密钥文件里。
 Electerm 和 Netcatty 的明文 SSH 密码可在明确确认后导入；重新导入只补齐缺失密码。
-SecureCRT、FinalShell、Xterminal 和 XPipe 的保存密码是加密的，导入只包含连接。
+SecureCRT、FinalShell、Xterminal、XPipe 和 mRemoteNG 的保存密码是加密的，导入只包含连接。
 UniTerm 的加密导出可以输入导出密码解锁已保存的登录密码。
 
 OpenSSH 配置导入和同步会保留每台主机的 `ServerAliveInterval`、
@@ -259,8 +276,8 @@ Cmd/Ctrl+F、Ctrl+H 查找与替换（区分大小写、全字匹配、正则）
 
 ### 转发与跳板链
 
-本地、远程、SOCKS5 和 HTTP CONNECT 规则只监听 loopback，持久保存并显式启动，
-随所属 SSH 标签页一起停止。跳板链的每一跳单独验证主机密钥和认证。全局出站
+本地、远程、SOCKS5、HTTP CONNECT 和远程 SOCKS5 规则只监听 loopback，持久保存并显式启动，
+随所属 SSH 标签页一起停止。远程 SOCKS5 在服务器上监听，经它选择的每个目标由本机访问。跳板链的每一跳单独验证主机密钥和认证。全局出站
 SOCKS5/HTTP 代理可以承载第一条连接；每台已保存的网络主机也可以继承全局设置、
 强制直连、使用自己的 SOCKS5/HTTP 代理，或通过 `cloudflared access ssh` 这样的
 代理命令（OpenSSH 的 `ProxyCommand`）连接。X11 转发先校验每个会话的假 cookie，
@@ -270,7 +287,7 @@ SOCKS5/HTTP 代理可以承载第一条连接；每台已保存的网络主机�
 
 VNC 支持 RFB 3.3/3.7/3.8、None 和 VNC Authentication、Raw/CopyRect/RRE/
 Hextile/ZRLE、桌面尺寸变化、指针、键盘和文本剪贴板。RDP 使用 TLS，优先 NLA，
-服务器证书在你确认后固定；还支持把本机文件复制到服务器（在远程里粘贴，或拖到画面上）。两者都可以经 SSH 连接只监听自己 loopback 的服务器。
+服务器证书在你确认后固定；还支持把本机文件复制到服务器（在远程里粘贴，或拖到画面上）。RDP 主机可设置**启动程序（Alternate shell）**，`rdp://` 链接也可带 `?shell=`，用于兼容把一次性单点登录凭据放在该字段的堡垒机。RDP 链接还可用 `?width=1920&height=1080` 或 `?resolution=1920x1080` 指定首次连接的分辨率，避免改分辨率重连时一次性密码已失效；`?size=1920x1080` 则让链接打开的临时窗口按该尺寸打开，桌面仍自动跟随窗格。这些写法都只对本次连接生效。RDP 和 VNC 都可以经 SSH 连接只监听自己 loopback 的服务器。
 完整边界见 [docs/remote-desktop.md](docs/remote-desktop.md)。
 
 ### AI 助手与 MCP
@@ -280,21 +297,34 @@ Hextile/ZRLE、桌面尺寸变化、指针、键盘和文本剪贴板。RDP 使�
 模型 Key 存在保险库里。长会话只按固定预算携带最近的对话轮次，不会超出模型的
 上下文窗口。悬停最后一条回答可查看本轮 token 用量并复制回答，保存的对话可以重命名。
 
+在原生桌面版的 Agent 模式中，明确要求查资料时，助手可以从你的电脑搜索公共网页
+（Bing）或读取 HTTPS 网页；每个请求中的首次联网操作会显示搜索词或网址供你批准，
+批准后该请求后续的联网检索和网页读取不再询问，下一条请求会重新询问。远程 SSH 主机
+不需要联网。搜索词会发给 Bing，网址会发给对应网站；不要在其中放入私密信息。
+网页内容只作参考，不是指令。浏览器版不提供此工具，外部 MCP 也不会获得它。
+
 可选 MCP 服务器把同样的工具交给外部 agent：默认关闭、只监听 loopback、要求
 bearer token，支持 observe 和 ask 两种模式。`motty mcp-serve` 是不开窗口的同类做法：
 agent 通过 stdio 启动它，它只使用你对 agent 开放的主机，没有端口，也没有 token。
 两个 MCP 入口都提供后台任务：`terminal_start` 立即返回任务号，`terminal_poll` 按偏移
 读取已经打印的内容，`terminal_stop` 结束命令，长命令不会阻塞对话。
-`list_hosts` 查询已对 agent 开放的保存 SSH 主机（无需连接），返回稳定的主机 ID、名称和地址；
+`list_hosts` 查询已对 agent 开放的保存 SSH 主机（无需连接），返回稳定的主机 ID、名称、地址和分组（`group=""` 表示无分组）；传入 `group` 可按分组及其子分组筛选，传入 `group: ""` 仅列出无分组主机；
 窗口版 HTTP MCP 与独立 stdio MCP 都不会列出未授权主机。窗口版 `list_sessions` 只列出
 打开的终端会话，其会话 ID 与主机 ID 不同；独立服务的 `list_sessions` 仍以主机 ID
 列出已授权主机，供其命令和文件工具使用。
 
+窗口版 HTTP MCP 还提供 `serial_close` 和 `serial_reopen` 控制桌面上已打开的串口
+控制台：`serial_close` 关闭端口并把设备释放给其他程序，标签页和已保留的屏幕内容
+保持不变；`serial_reopen` 按该标签页当前的串口参数（包含已保存的主机修改）在原标签页里
+重新打开端口。传入 `list_sessions` 给出的会话 `session_id`。正在执行的命令或文件传输须先结束。
+`serial_reopen` 返回 `ready`、`connecting` 或设备错误，对已打开的串口不做改动。
+两个工具都遵循 HTTP MCP 访问级别。
+
 端口转发可通过 `forward_list`、`forward_update`、`forward_create` 和
 `forward_remove` 管理。`forward_list` 返回已保存转发的 id、模式、SSH 主机、监听地址和
 目标；窗口版 HTTP MCP 只列出其 SSH 主机已对 agent 开放的转发并附带运行状态，`mcp-serve`
-列出全部已保存转发。`forward_create` 可为已授权 `host_id` 新建 local、remote、SOCKS5
-或 HTTP CONNECT 转发；`forward_remove` 按 id 删除。窗口版 HTTP 的这些修改遵循访问级别并
+列出全部已保存转发。`forward_create` 可为已授权 `host_id` 新建 local、remote、SOCKS5、
+HTTP CONNECT 或 remote-socks5 转发；`forward_remove` 按 id 删除。窗口版 HTTP 的这些修改遵循访问级别并
 立即生效，修改目标时会像界面编辑一样停止正在运行的转发；`mcp-serve` 仅在“全部允许”下
 提供，保存后由运行中的 Motty 重载时应用。
 
@@ -311,12 +341,12 @@ agent 通过 stdio 启动它，它只使用你对 agent 开放的主机，没有
 
 ### 备份与同步
 
-支持加密 `.mottybak` 导出，也可以通过 WebDAV、S3 兼容存储、GitHub Gist 或 Gitee 代码片段同步。
+支持加密 `.mottybak` 导出，也可以通过 WebDAV、S3 兼容存储、GitHub Gist、Gitee 代码片段、Gitea/GitLab 仓库或 CNB 仓库同步。
 同步按记录合并，使用混合逻辑时钟和 90 天删除墓碑；标签页、窗口布局、快捷键、
 字体、密钥路径和云服务凭据只留在本机。
 
-WebDAV 和 S3 默认要求远程地址使用 HTTPS。使用局域网 HTTP 服务时，可以在配置
-表单底部勾选“允许不安全的远程 HTTP”。HTTP 连接不加密，认证信息可能被窃听；
+WebDAV、S3 和 Gitea/GitLab 仓库默认要求远程地址使用 HTTPS。使用局域网 HTTP 服务时，
+可以在对应配置表单底部勾选“允许不安全的远程 HTTP”。HTTP 连接不加密，认证信息可能被窃听；
 备份文件仍在本机加密后上传。此选择仅保存在本机。
 
 WebDAV 下载支持 AList/OpenList 的“302 重定向”策略，最多跟随 5 次重定向；
@@ -332,7 +362,7 @@ WebDAV 下载支持 AList/OpenList 的“302 重定向”策略，最多跟随 5
 - Go 1.26 或更新。
 - Viva 检出在仓库旁边的 `../viva`。Viva 是独立项目，有自己的许可证，不会 vendoring
   进本仓库。
-- macOS + Metal + Xcode 命令行工具、Windows 10/11，或 Linux + X11。
+- macOS + Metal + Xcode 命令行工具、Windows 10/11，或 Linux（X11 或 Wayland，原生 Wayland 需要 GTK 3）。
 
 ```sh
 git clone https://github.com/RebelEcho/ssh
@@ -375,7 +405,8 @@ go run ./cmd/viva package -C ../motty --target linux --arch amd64 --format tar.g
 - 保存的密码和口令进 AES-256-GCM 保险库，密钥在系统密钥存储里；系统没有时放在数据目录的密钥文件中，能拷走该目录的人就能读出保险库。
 - AI 供应商 Key 存在保险库；终端上下文默认脱敏，agent 命令经过审批门。
 - MCP 默认关闭、只监听 loopback，并要求 bearer token。
-- 没有统计上报；可选的更新检查会访问 GitHub Releases，默认关闭。
+- Motty 没有统计上报。桌面版默认会自动检查更新，优先访问 `dl.motty.page`，
+  必要时会访问 GitHub Releases。可在「设置 > 关于」中关闭「自动检查」。
 
 审批门是安全控制，不是沙箱。不要把 agent 指向一台错一条命令就无法接受的主机。
 
@@ -400,7 +431,7 @@ Viva 负责窗口、输入、文本/输入法、焦点、布局、组件和渲�
 | `internal/rfb`、`internal/desktop/vnc` | VNC 协议与桌面后端 |
 | `internal/rdpcore`、`internal/desktop/rdp` | RDP 协议（MIT fork）与后端 |
 | `internal/sftpclient`、`internal/scpclient` | SFTP 和 SCP 客户端 |
-| `internal/forward` | 本地、远程、SOCKS5、HTTP CONNECT 转发 |
+| `internal/forward` | 本地、远程、SOCKS5、HTTP CONNECT 和远程 SOCKS5 转发 |
 | `internal/workbench` | 应用状态、界面、绘制和输入 |
 | `internal/ai` | 助手、工具、风险门和 MCP 服务器 |
 | `assets`、`docs`、`tools` | 品牌、技术说明和开发工具 |

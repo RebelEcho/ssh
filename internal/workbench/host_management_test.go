@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"motty/internal/configstore"
+	"motty/internal/i18n"
 	"motty/internal/sshconn"
 	layoutcore "motty/internal/workspace"
 
@@ -41,6 +43,42 @@ func TestHostListKeepsTagsWhenShowingStatus(t *testing.T) {
 	}
 }
 
+func TestHostListMasksNotesInPlaceUnderPrivacyMode(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.setLanguage(i18n.Chinese)
+	state.hosts[1].Notes = "deployment notes"
+	state.syncVisible()
+	state.hostPrivacy = hostPrivacyState{enabled: true, maskName: true, maskAddress: true, maskUser: true, maskNotes: true}
+	var canvas gfx.Canvas
+	size := gfx.Size{Width: 2000, Height: 900}
+	labels := func() []string {
+		canvas.Reset()
+		state.Paint(&canvas, size)
+		canvas.RunAfterPaint()
+		var texts []string
+		for _, text := range canvas.Texts() {
+			texts = append(texts, text.Value)
+		}
+		return texts
+	}
+	texts := labels()
+	for _, want := range []string{state.messages.Tools.HostFieldName, state.messages.Tools.HostFieldNotes} {
+		if !slices.Contains(texts, want) {
+			t.Fatalf("missing column header %q in %q", want, texts)
+		}
+	}
+	if slices.Contains(texts, state.messages.Tools.FilesColumnName) {
+		t.Fatalf("host list reused the file column header: %q", texts)
+	}
+	if slices.Contains(texts, "deployment notes") {
+		t.Fatalf("privacy mode left notes readable: %q", texts)
+	}
+	state.hostPrivacy.maskNotes = false
+	if texts = labels(); !slices.Contains(texts, "deployment notes") {
+		t.Fatalf("unmasked notes stayed hidden: %q", texts)
+	}
+}
+
 func TestHostListKeepsNotesInNarrowWindow(t *testing.T) {
 	var c hostListColumns
 	c.layout(880, 110, hostListFields{}, true)
@@ -49,12 +87,42 @@ func TestHostListKeepsNotesInNarrowWindow(t *testing.T) {
 	}
 }
 
+func TestHostColumnNameHeaderStaysAlignedWithNestedGroups(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.setLanguage(i18n.Chinese)
+	headerX := func() float32 {
+		var canvas gfx.Canvas
+		state.Paint(&canvas, gfx.Size{Width: 1200, Height: 900})
+		for _, item := range canvas.Texts() {
+			if item.Value == state.messages.Tools.HostFieldName {
+				return item.Bounds.X
+			}
+		}
+		t.Fatalf("missing %q column header", state.messages.Tools.HostFieldName)
+		return 0
+	}
+	baseX := headerX()
+	state.hosts[0].Group = "a/b/c"
+	state.hostDataChanged()
+	nestedX := headerX()
+	if nestedX != baseX {
+		t.Fatalf("name column header shifted from x=%v to x=%v after nesting host (delta=%v)", baseX, nestedX, nestedX-baseX)
+	}
+	if i := state.hostGroupIndex("a"); i >= 0 {
+		state.hostGroups[i].Expanded = false
+		state.syncVisible()
+		if collapsedX := headerX(); collapsedX != baseX {
+			t.Fatalf("name column header shifted from x=%v to x=%v after collapsing group", baseX, collapsedX)
+		}
+	}
+}
+
 func TestHostColumnDragWhileCompressed(t *testing.T) {
-	preferred := hostColumnWidths{0, 300, 68, 190, 198, 124}
+	preferred := hostColumnWidths{0, 300, 68, 190, 198, 124, 110}
 	c := hostListColumns{chosen: preferred}
 	c.layout(880, 110, hostListFields{}, true)
 	before := c.widths
-	c.resize(3, 10, false)
+	c.resize(4, 10, false)
 	c.layout(880, 110, hostListFields{}, true)
 	if delta := c.widths[hostColTags] - before[hostColTags]; delta < 9.99 || delta > 10.01 {
 		t.Fatalf("drag moved tags by %v instead of 10", delta)
@@ -71,16 +139,16 @@ func TestHostColumnFitMovesOnlySelectedDivider(t *testing.T) {
 	for _, tc := range []struct {
 		divider int
 		delta   float32
-	}{{0, -500}, {3, 40}, {3, -40}} {
-		c := hostListColumns{chosen: hostColumnWidths{0, 300, 68, 190, 198, 124}}
+	}{{0, -500}, {4, 40}, {4, -40}} {
+		c := hostListColumns{chosen: hostColumnWidths{0, 300, 68, 190, 198, 124, 110}}
 		c.layout(2000, 110, hostListFields{}, true)
 		before, saved := c.widths, c.chosen
 		c.resize(tc.divider, tc.delta, true)
 		c.layout(2000, 110, hostListFields{}, true)
 		var shift float32
-		for k := range before {
+		for i, k := range c.visible[:c.count] {
 			shift += c.widths[k] - before[k]
-			if k == tc.divider {
+			if i == tc.divider {
 				if shift != tc.delta {
 					t.Fatalf("divider %d moved %v, want %v", k, shift, tc.delta)
 				}
@@ -102,7 +170,7 @@ func TestHostColumnDragFitAndRestore(t *testing.T) {
 	paint()
 	c := &state.hostList.columns
 	initial := c.widths
-	id := c.handlers.Parts().At(3)
+	id := c.handlers.Parts().At(4)
 	hit, ok := hitByID(&canvas, id)
 	if !ok || hit.Role != gfx.RoleSeparator {
 		t.Fatalf("missing tag divider: %+v", hit)
@@ -142,7 +210,7 @@ func TestHostColumnDragFitAndRestore(t *testing.T) {
 	if saved.HostColumnFits[hostColTags] != fitted[hostColTags] || saved.HostColumnWidths[hostColNotes] != initial[hostColNotes]-30 || saved.HostColumnFits[hostColNotes] != 0 {
 		t.Fatalf("unexpected saved widths after fit: manual %v, fitted %v", saved.HostColumnWidths, saved.HostColumnFits)
 	}
-	if got, want := c.dividers[3].X, x+fitted[hostColTags]-initial[hostColTags]; got < want-0.01 || got > want+0.01 {
+	if got, want := c.dividers[4].X, x+fitted[hostColTags]-initial[hostColTags]; got < want-0.01 || got > want+0.01 {
 		t.Fatalf("tag divider at %v after fit, want %v", got, want)
 	}
 	state.resetHostColumnWidths()
@@ -166,7 +234,171 @@ func TestHostColumnDragFitAndRestore(t *testing.T) {
 	}
 }
 
-func TestSelectedHostsOpenPreselectedTemporaryWorkspace(t *testing.T) {
+func TestHostColumnLayoutKeepsLegacyManualWidthsAndDropsFits(t *testing.T) {
+	var saved savedState
+	const legacy = `{"host_column_widths":[0,360,0,170,0,0],"host_column_fits":[271,110.21484,68,68,285.6504,0]}`
+	if err := json.Unmarshal([]byte(legacy), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if want := (hostColumnWidths{hostColAddress: 360, hostColTags: 170}); saved.HostColumnWidths != want {
+		t.Fatalf("legacy manual widths = %v, want %v", saved.HostColumnWidths, want)
+	}
+	if saved.HostColumnFits != (hostColumnFits{}) {
+		t.Fatalf("legacy fit was replayed: %v", saved.HostColumnFits)
+	}
+
+	const current = `{"host_column_fits":[271,110.21484,68,68,285.6504,0,140]}`
+	if err := json.Unmarshal([]byte(current), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if want := (hostColumnFits{271, 110.21484, 68, 68, 285.6504, 0, 140}); saved.HostColumnFits != want {
+		t.Fatalf("current fits = %v, want %v", saved.HostColumnFits, want)
+	}
+	if err := json.Unmarshal([]byte(legacy), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.HostColumnFits != (hostColumnFits{}) {
+		t.Fatalf("legacy fit retained the previous value: %v", saved.HostColumnFits)
+	}
+	if err := json.Unmarshal([]byte(`{"host_column_fits":[271,"wide"]}`), &saved); err == nil {
+		t.Fatal("a malformed fit was accepted")
+	}
+}
+
+func TestHostColumnDragPersistsAfterLegacyLayoutLoad(t *testing.T) {
+	options := testOptions(t)
+	store, err := configstore.Open(options.StatePath, configFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	legacy := []configstore.Entry{
+		{Kind: kindSetting, ID: "host_column_widths", Payload: []byte(`{"d":[0,360,0,170,0,0]}`)},
+		{Kind: kindSetting, ID: "host_column_fits", Payload: []byte(`{"d":[271,110,68,68,285,0]}`)},
+	}
+	if _, err := store.Commit(configstore.Change{Put: legacy}); err != nil {
+		t.Fatal(err)
+	}
+	state := newTestState(t, options)
+	if err := state.saveWithResult(); err != nil {
+		t.Fatal(err)
+	}
+	columns := &state.hostList.columns
+	columns.layout(1750, hostRowLeadWidth(state.Theme()), state.hostFields, false)
+	divider := slices.Index(columns.visible[:columns.count], hostColAddress)
+	if divider < 0 || divider+1 >= columns.count || columns.widths[hostColAddress] != 360 {
+		t.Fatalf("unexpected restored address column: divider %d, widths %v", divider, columns.widths)
+	}
+	columns.resize(divider, 48, false)
+	if err := state.saveWithResult(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := newTestState(t, options)
+	widths := restarted.hostList.columns.chosen
+	if widths[hostColAddress] != 408 || widths[hostColTags] != 170 {
+		t.Fatalf("manual widths after restarting = %v, want address 408 and tags 170", widths)
+	}
+}
+
+func TestHostColumnSettingsFromNewerLayoutSurviveSave(t *testing.T) {
+	options := testOptions(t)
+	store, err := configstore.Open(options.StatePath, configFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	future := []configstore.Entry{
+		{Kind: kindSetting, ID: "host_column_widths", Payload: []byte(`{"d":[0,360,0,170,0,0,140,120]}`)},
+		{Kind: kindSetting, ID: "host_column_fits", Payload: []byte(`{"d":[271,110,68,68,285,0,140,120]}`)},
+	}
+	if _, err := store.Commit(configstore.Change{Put: future}); err != nil {
+		t.Fatal(err)
+	}
+	columnRecords := func() []configstore.Record {
+		t.Helper()
+		records, err := store.Records()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(records, func(record configstore.Record) bool {
+			return record.Kind != kindSetting || (record.ID != "host_column_widths" && record.ID != "host_column_fits")
+		})
+	}
+	before := columnRecords()
+	if kept, refused := holdableRecords(before); len(kept) != len(future) || refused != 0 {
+		t.Fatalf("newer layouts in sync: kept %d, refused %d", len(kept), refused)
+	}
+	state := newTestState(t, options)
+	if columns := state.hostList.columns; columns.chosen != (hostColumnWidths{}) || columns.fitted != (hostColumnWidths{}) {
+		t.Fatalf("applied an unsupported layout: manual %v, fitted %v", columns.chosen, columns.fitted)
+	}
+	state.hostView = hostViewGrid
+	if err := state.saveWithResult(); err != nil {
+		t.Fatal(err)
+	}
+	if after := columnRecords(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("saving an unrelated preference changed newer layouts: before %+v, after %+v", before, after)
+	}
+}
+
+func TestHostListTruncatesTagWhenColumnIsNarrow(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.hosts[0].Tags = "SkyWalking-prod"
+	state.hosts[0].Notes = "trace-node"
+	state.hosts[1].Tags = "会员中心-prod, ops"
+	state.hosts[2].Tags = "ops"
+	state.hostList.columns.fitted[hostColTags] = 68
+	state.syncVisible()
+
+	var canvas gfx.Canvas
+	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+	canvas.RunAfterPaint()
+
+	if got := state.hostList.columns.widths[hostColTags]; got != 68 {
+		t.Fatalf("tags column width = %v, want 68", got)
+	}
+	var notesX float32
+	for _, item := range canvas.Texts() {
+		if item.Value == "trace-node" {
+			notesX = item.Bounds.X
+			break
+		}
+	}
+	if notesX == 0 {
+		t.Fatal("missing notes column text for boundary check")
+	}
+
+	var asciiTruncated, cjkTruncated, shortWhole bool
+	for _, item := range canvas.Texts() {
+		if item.Value == "SkyWalking-prod" || item.Value == "会员中心-prod" {
+			t.Fatalf("untruncated long tag %q unexpectedly fit in 68px column", item.Value)
+		}
+		switch {
+		case strings.HasPrefix(item.Value, "Sky") && strings.HasSuffix(item.Value, "…"):
+			if item.Bounds.Right() > notesX-hostColumnGap+0.5 {
+				t.Fatalf("truncated tag %q overflowed gutter: right=%v notesX=%v", item.Value, item.Bounds.Right(), notesX)
+			}
+			asciiTruncated = true
+		case strings.HasPrefix(item.Value, "会员") && strings.HasSuffix(item.Value, "…"):
+			cjkTruncated = true
+		case item.Value == "ops":
+			shortWhole = true
+		}
+	}
+	if !asciiTruncated || !cjkTruncated || !shortWhole {
+		t.Fatalf("tag visibility mismatch: asciiTruncated=%v cjkTruncated=%v shortWhole=%v", asciiTruncated, cjkTruncated, shortWhole)
+	}
+
+	var shown [maxHostTags]string
+	if count := state.fitHostTags(&canvas, Host{Tags: "SkyWalking-prod"}, 4, &shown); count != 0 {
+		t.Fatalf("tiny width fitted %d tag(s) %q, want 0", count, shown[:count])
+	}
+	if count := state.fitHostTags(&canvas, Host{Tags: ""}, 60, &shown); count != 0 {
+		t.Fatalf("empty tags fitted %d tag(s), want 0", count)
+	}
+}
+
+func TestSelectedHostsConnectInOneClickToTemporaryWorkspace(t *testing.T) {
 	world, options := newWorld(t)
 	state := newTestState(t, options)
 	state.Click(hitHostCheckList.At(int(state.hosts[1].ID)))
@@ -176,13 +408,18 @@ func TestSelectedHostsOpenPreselectedTemporaryWorkspace(t *testing.T) {
 		t.Fatalf("batch connect control = %+v found=%v", hit, ok)
 	}
 	state.Click(hitConnectSelectedHosts)
-	if state.modal != modalWorkspaceDraft || state.workspaceDraft.mode != workspaceDraftTemporary ||
-		!state.workspaceDraft.selected[state.hosts[0].CatalogID] || !state.workspaceDraft.selected[state.hosts[1].CatalogID] || !isGrid(state.workspaceDraft.layout, 2) {
-		t.Fatalf("draft = %+v", state.workspaceDraft)
+	workspaceID := state.deck.ActiveWorkspace()
+	if state.modal != modalNone || state.activeSection != sectionTerminal || workspaceID == 0 ||
+		len(state.deck.Panes(workspaceID, nil)) != 2 || len(world.configs) != 2 {
+		t.Fatalf("batch connect left modal=%d section=%d workspace=%d panes=%d dials=%d",
+			state.modal, state.activeSection, workspaceID, len(state.deck.Panes(workspaceID, nil)), len(world.configs))
 	}
-	state.Click(hitWorkspaceDraftSubmit)
-	if len(world.configs) != 2 || len(state.deck.Panes(state.deck.ActiveWorkspace(), nil)) != 2 {
-		t.Fatalf("dials=%d panes=%d", len(world.configs), len(state.deck.Panes(state.deck.ActiveWorkspace(), nil)))
+	want := DefaultWorkspaceLayout(2)
+	if layout, ok := state.temporaryWorkspaceLayouts[workspaceID]; !ok || !layout.Equal(want) {
+		t.Fatalf("temporary layout = %+v recorded=%v, want %+v", layout, ok, want)
+	}
+	if world.configs[0].Host != state.hosts[0].Address || world.configs[1].Host != state.hosts[1].Address {
+		t.Fatalf("connected hosts = %q, %q; want catalog order", world.configs[0].Host, world.configs[1].Host)
 	}
 }
 
@@ -200,8 +437,9 @@ func TestSelectedHostsBeyondPaneLimitCannotOpenWorkspace(t *testing.T) {
 	if hit, ok := hitByID(canvas, hitConnectSelectedHosts); !ok || !hit.Disabled {
 		t.Fatalf("over-limit control = %+v found=%v", hit, ok)
 	}
+	beforeSection, beforeWorkspace := state.activeSection, state.deck.ActiveWorkspace()
 	state.Click(hitConnectSelectedHosts)
-	if state.modal == modalWorkspaceDraft {
+	if state.activeSection != beforeSection || state.deck.ActiveWorkspace() != beforeWorkspace {
 		t.Fatal("over-limit selection opened a workspace")
 	}
 }
@@ -218,14 +456,16 @@ func TestSelectedHostsDoesNotSilentlyDropNonSSHHosts(t *testing.T) {
 	if hit, ok := hitByID(canvas, hitConnectSelectedHosts); !ok || !hit.Disabled {
 		t.Fatalf("mixed selection control = %+v found=%v", hit, ok)
 	}
+	beforeSection, beforeWorkspace := state.activeSection, state.deck.ActiveWorkspace()
 	state.Click(hitConnectSelectedHosts)
-	if state.modal == modalWorkspaceDraft {
+	if state.activeSection != beforeSection || state.deck.ActiveWorkspace() != beforeWorkspace {
 		t.Fatal("mixed selection opened a partial SSH workspace")
 	}
 }
 
 func fillNewHost(state *State, label, address, user, password string) {
 	state.Click(hitAddHost)
+	chooseNewHostType(state, connectionSSH)
 	typeInto(state, hitDialogLabel, label)
 	typeInto(state, hitDialogAddress, address)
 	typeInto(state, hitDialogUser, user)
@@ -471,15 +711,13 @@ func TestNewSSHHostDefaultsToRootWhenUsernameSettingIsBlank(t *testing.T) {
 	}
 }
 
-func TestTelnetAndSerialHostsDoNotOfferAPassword(t *testing.T) {
-	for _, protocol := range []hostProtocol{protocolTelnet, protocolSerial} {
-		state := newTestState(t, testOptions(t))
-		state.openHostDialog()
-		state.editor.setProtocol(protocol)
-		canvas, _ := paintedTexts(state)
-		if _, ok := hitByID(canvas, hitDialogPassword); ok {
-			t.Fatalf("protocol %d painted a password field", protocol)
-		}
+func TestSerialHostDoesNotOfferAPassword(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.openHostDialog()
+	state.editor.setProtocol(protocolSerial)
+	canvas, _ := paintedTexts(state)
+	if _, ok := hitByID(canvas, hitDialogPassword); ok {
+		t.Fatal("serial host painted a password field")
 	}
 }
 
@@ -489,22 +727,25 @@ func TestSwitchingToSSHWithAdvancedOpenDoesNotPaintStaleBoxes(t *testing.T) {
 	state.editor.setProtocol(protocolSSH)
 	state.editor.terminal = terminalMosh
 	state.editor.advancedOpen = true
-	size := gfx.Size{Width: 900, Height: 600}
-	canvas, _ := paintAt(state, size)
+	size := gfx.Size{Width: 900, Height: 1200}
+	paintAt(state, size)
 
-	sshChoice := gfx.ID{}
-	for _, hit := range canvas.Hits() {
-		if hit.Label == "SSH" && hit.Role == gfx.RoleRadio {
-			sshChoice = hit.ID
-			break
-		}
+	// The split connection-type sidebar switches the mosh session back to SSH in
+	// one click while Advanced is open.
+	driver := modalEventDriverSize(t, state, int(size.Width), int(size.Height))
+	if err := driver.Paint(); err != nil {
+		t.Fatal(err)
 	}
-	if sshChoice.IsZero() {
-		t.Fatal("no SSH choice hit")
+	clickPaintedHit(t, driver, hitHostTypeChoice.At(int(connectionSSH)))
+	if err := driver.Paint(); err != nil {
+		t.Fatal(err)
 	}
-	clickInEventPass(t, state, size, sshChoice)
 	if state.editor.terminal != terminalSSH {
 		t.Fatalf("terminal = %v, want terminalSSH", state.editor.terminal)
+	}
+	canvas, texts := paintAt(state, size)
+	if _, ok := hitByID(canvas, hitDialogForwardX11); !ok || !contains(texts, state.messages.Tools.AdvancedSession) {
+		t.Fatal("the SSH advanced rows were not painted after changing type")
 	}
 }
 
@@ -662,6 +903,71 @@ func TestPasswordFieldIsNotPartOfTheHostConfiguration(t *testing.T) {
 	}
 }
 
+func TestHostSixelChoiceShowsExplicitOverrideAcrossGlobalChanges(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	original := state.hosts[0]
+	updated := original
+	updated.SixelMode = hostSixelOff
+	if err := state.saveEditedHost(updated, original, true); err != nil {
+		t.Fatal(err)
+	}
+
+	size := gfx.Size{Width: 1400, Height: 1500}
+	openAtSixel := func() *gfx.Canvas {
+		t.Helper()
+		state.openEditHostID(original.ID)
+		form := &state.editor.form
+		for {
+			canvas, _ := paintAt(state, size)
+			for _, hit := range canvas.Hits() {
+				if hit.Role == gfx.RoleRadio && hit.Label == state.messages.HostSixelDefault {
+					return canvas
+				}
+			}
+			before := form.offset
+			form.scrollBy(form.viewport.Height / 2)
+			if form.offset <= before {
+				t.Fatal("Sixel choices missing after scrolling through the host form")
+			}
+		}
+	}
+	for _, compatible := range []bool{false, true} {
+		state.setTerminalSixelCompatMode(compatible)
+		canvas := openAtSixel()
+		for _, label := range []string{state.messages.HostSixelDefault, state.messages.HostSixelOn, state.messages.HostSixelOff} {
+			found := false
+			for _, hit := range canvas.Hits() {
+				if hit.Role != gfx.RoleRadio || hit.Label != label {
+					continue
+				}
+				found = true
+				if hit.Selected != (label == state.messages.HostSixelOff) {
+					t.Fatalf("global compatibility = %v, choice %q selected = %v", compatible, label, hit.Selected)
+				}
+				break
+			}
+			if !found {
+				t.Fatalf("global compatibility = %v, no choice %q", compatible, label)
+			}
+		}
+		state.Click(hitDialogCancel)
+	}
+	canvas := openAtSixel()
+	for _, hit := range canvas.Hits() {
+		if hit.Role == gfx.RoleRadio && hit.Label == state.messages.HostSixelDefault {
+			clickInEventPass(t, state, size, hit.ID)
+			break
+		}
+	}
+	if state.editor.sixelMode != hostSixelDefault {
+		t.Fatal("selecting the global value did not clear the explicit override")
+	}
+	state.Click(hitDialogSubmit)
+	if state.hosts[0].SixelMode != hostSixelDefault {
+		t.Fatal("the cleared override was not saved")
+	}
+}
+
 func TestEditHostReusesDialogAndPersists(t *testing.T) {
 	options := testOptions(t)
 	state := newTestState(t, options)
@@ -758,6 +1064,208 @@ func TestCopyHostSavesAsADistinctHostAtTheSameDestination(t *testing.T) {
 	restarted := newTestState(t, options)
 	if len(restarted.hosts) != 4 || restarted.hosts[3].CatalogID != copied.CatalogID || restarted.hosts[0].CatalogID != original.CatalogID {
 		t.Fatalf("hosts at one destination were not persisted apart: %+v", restarted.hosts)
+	}
+}
+
+func TestCopyHostPreservesItsJumpRoute(t *testing.T) {
+	options := testOptions(t)
+	state := newTestState(t, options)
+	original := state.hosts[0]
+	jump := state.hosts[1]
+	route := proxyRecord{ID: 1, TargetID: original.ID, JumpID: jump.ID, Stopped: true, ViaShell: true, Relay: "ncat %h %p"}
+	state.proxies = []proxyRecord{route}
+	state.nextProxyID = 2
+	state.refreshProxies()
+
+	state.Click(hitHostCheckList.At(int(original.ID)))
+	clickHostAction(state, hitCopyHost)
+	state.Click(hitDialogSubmit)
+
+	if state.modal != modalNone || state.dialogError != "" {
+		t.Fatalf("copy failed: modal=%d error=%q", state.modal, state.dialogError)
+	}
+	if len(state.hosts) != 4 || len(state.proxies) != 2 {
+		t.Fatalf("copy left hosts=%d routes=%d", len(state.hosts), len(state.proxies))
+	}
+	copied := state.hosts[len(state.hosts)-1]
+	originalRoute, originalOK := state.proxyRouteForTarget(original.ID)
+	copiedRoute, copiedOK := state.proxyRouteForTarget(copied.ID)
+	if !originalOK || !copiedOK || originalRoute.ID == copiedRoute.ID {
+		t.Fatalf("copy routes original=%+v copied=%+v", originalRoute, copiedRoute)
+	}
+	if copiedRoute.JumpID != jump.ID || !copiedRoute.Stopped || !copiedRoute.ViaShell || copiedRoute.Relay != route.Relay {
+		t.Fatalf("copied route = %+v, want jump=%d stopped=%v shell=%v relay=%q", copiedRoute, jump.ID, route.Stopped, route.ViaShell, route.Relay)
+	}
+	if state.nextProxyID != copiedRoute.ID+1 {
+		t.Fatalf("next proxy id = %d, want %d", state.nextProxyID, copiedRoute.ID+1)
+	}
+
+	restarted := newTestState(t, options)
+	reloadedOriginal, originalOK := restarted.proxyRouteForTarget(original.ID)
+	reloadedCopy, copiedOK := restarted.proxyRouteForTarget(copied.ID)
+	if !originalOK || !copiedOK || reloadedOriginal.JumpID != jump.ID || reloadedCopy.JumpID != jump.ID {
+		t.Fatalf("routes did not persist: original=%+v (%v) copied=%+v (%v)", reloadedOriginal, originalOK, reloadedCopy, copiedOK)
+	}
+	if !reloadedCopy.Stopped || !reloadedCopy.ViaShell || reloadedCopy.Relay != route.Relay {
+		t.Fatalf("route settings did not persist: %+v", reloadedCopy)
+	}
+}
+
+func TestCopyHostPreviewsAndTestsTheRouteItWillSave(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped=%t", stopped), func(t *testing.T) {
+			world, options := newWorld(t)
+			state := newTestState(t, options)
+			source, jump, outer := state.hosts[0], state.hosts[1], state.hosts[2]
+			state.proxies = []proxyRecord{
+				{ID: 1, TargetID: source.ID, JumpID: jump.ID, Stopped: stopped, ViaShell: true, Relay: "ncat %h %p"},
+				{ID: 2, TargetID: jump.ID, JumpID: outer.ID},
+			}
+			state.nextProxyID = 3
+			state.refreshProxies()
+			state.openCopyHostID(source.ID)
+			state.editor.address = text.Editor{}
+			state.editor.address.Insert("copy.example.org")
+			want := fmt.Sprintf(state.messages.Tools.HostJumpDescriptionFmt, jump.Label)
+			if state.hostJumpDescription() != want || state.hostJumpConfigureEnabled() {
+				t.Fatalf("copy must preview %q without editing the original route", want)
+			}
+
+			state.Click(hitDialogTest)
+			if len(world.configs) != 1 || world.configs[0].Host != "copy.example.org" {
+				t.Fatalf("test did not dial the draft endpoint: %s", state.hostTest.message)
+			}
+			if state.hostTest.draft.ID != 0 || state.hostTest.draft.CatalogID != "" {
+				t.Fatal("test borrowed a saved host identity")
+			}
+			if state.nextProxyID != 3 || len(state.proxies) != 2 || len(state.hosts) != 3 {
+				t.Fatal("testing a copy changed the catalog")
+			}
+			tested := world.configs[0]
+			if stopped {
+				if len(tested.ProxyJumps) != 0 || len(tested.Relays) != 0 {
+					t.Fatal("a stopped route was used for the test")
+				}
+			} else {
+				if len(tested.ProxyJumps) != 2 || tested.ProxyJumps[0].Host != outer.Address || tested.ProxyJumps[1].Host != jump.Address {
+					t.Fatalf("test jumps = %v", tested.ProxyJumps)
+				}
+				target := sshconn.Endpoint{Host: tested.Host, User: tested.User, Port: tested.Port}
+				if tested.Relays[target].Command != "ncat %h %p" {
+					t.Fatal("missing shell relay for the draft endpoint")
+				}
+			}
+			state.Click(hitDialogSubmit)
+			if state.modal != modalNone || len(state.hosts) != 4 {
+				t.Fatalf("copy failed: %s", state.dialogError)
+			}
+			state.openHostSession(state.hosts[3])
+			if len(world.configs) != 2 || !slices.Equal(tested.ProxyJumps, world.configs[1].ProxyJumps) ||
+				!reflect.DeepEqual(tested.Relays, world.configs[1].Relays) {
+				t.Fatal("test and saved host used different routes")
+			}
+		})
+	}
+}
+
+func TestCopyHostDesktopRouteOwnsTheTunnelSwitch(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	source := addStreamHost(state, Host{Label: "Desktop", Address: "desktop.example.org", Protocol: protocolRDP})
+	jump := state.hosts[0]
+	state.proxies = []proxyRecord{{ID: 1, TargetID: source.ID, JumpID: jump.ID}}
+	state.refreshProxies()
+	state.openCopyHostID(source.ID)
+	if !state.desktopRouteConfigured() || state.hostJumpDescription() != fmt.Sprintf(state.messages.Tools.HostJumpDescriptionFmt, jump.Label) {
+		t.Fatal("desktop copy did not preview the inherited route")
+	}
+	state.Click(hitDialogViaSSH)
+	if state.editor.viaSSH {
+		t.Fatal("a routed desktop copy enabled the same-machine tunnel")
+	}
+	state.editor.setProtocol(protocolFTP)
+	if _, ok := state.hostCopyRoute(state.editor.host(0)); ok {
+		t.Fatal("switching to FTP kept a jump route")
+	}
+	state.editor.setProtocol(protocolVNC)
+	state.proxies = nil
+	state.refreshProxies()
+	state.Click(hitDialogViaSSH)
+	if state.desktopRouteConfigured() || !state.editor.viaSSH {
+		t.Fatal("a desktop without a route cannot enable its own tunnel")
+	}
+}
+
+func TestCopyHostPreservesJumpRouteAcrossCopyEntryPoints(t *testing.T) {
+	tests := []struct {
+		name  string
+		copy  func(*testing.T, *State, Host, string)
+		group string
+	}{
+		{
+			name: "clipboard paste",
+			copy: func(t *testing.T, state *State, host Host, group string) {
+				t.Helper()
+				if state.copyHostsToClipboard([]uint32{host.ID}) != 1 || !state.pasteHostsInto(group) {
+					t.Fatalf("paste failed: %q", state.dialogError)
+				}
+			},
+			group: "Copied",
+		},
+		{
+			name: "copy to group",
+			copy: func(t *testing.T, state *State, host Host, group string) {
+				t.Helper()
+				if !state.copyHostsToGroup([]uint32{host.ID}, group) {
+					t.Fatalf("copy to group failed: %q", state.dialogError)
+				}
+			},
+			group: "Copied",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newTestState(t, testOptions(t))
+			original := state.hosts[0]
+			jump := state.hosts[1]
+			state.proxies = []proxyRecord{{ID: 1, TargetID: original.ID, JumpID: jump.ID}}
+			state.nextProxyID = 2
+			state.refreshProxies()
+			tc.copy(t, state, original, tc.group)
+			if len(state.hosts) != 4 || len(state.proxies) != 2 {
+				t.Fatalf("hosts=%d routes=%d", len(state.hosts), len(state.proxies))
+			}
+			copied := state.hosts[len(state.hosts)-1]
+			route, ok := state.proxyRouteForTarget(copied.ID)
+			if !ok || route.JumpID != jump.ID || route.ID == 1 {
+				t.Fatalf("copy route = %+v (found=%v)", route, ok)
+			}
+		})
+	}
+}
+
+func TestCopyHostRouteRollsBackWhenSaveFails(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	original := state.hosts[0]
+	jump := state.hosts[1]
+	state.proxies = []proxyRecord{{ID: 7, TargetID: original.ID, JumpID: jump.ID}}
+	state.nextProxyID = 8
+	state.refreshProxies()
+	previousHosts, previousRoutes := len(state.hosts), len(state.proxies)
+	state.saveBlocked = true
+
+	state.Click(hitHostCheckList.At(int(original.ID)))
+	clickHostAction(state, hitCopyHost)
+	previousSelection := state.selectedHostID
+	state.Click(hitDialogSubmit)
+
+	if state.modal != modalNewHost || len(state.hosts) != previousHosts || len(state.proxies) != previousRoutes {
+		t.Fatalf("failed copy changed state: modal=%d hosts=%d routes=%d", state.modal, len(state.hosts), len(state.proxies))
+	}
+	if state.nextProxyID != 8 || state.selectedHostID != previousSelection {
+		t.Fatalf("failed copy left nextProxyID=%d selection=%d, want 8 and %d", state.nextProxyID, state.selectedHostID, previousSelection)
+	}
+	if _, ok := state.proxyRouteForTarget(state.hosts[previousHosts-1].ID); ok {
+		t.Fatal("failed copy left a route for the discarded host")
 	}
 }
 
@@ -1193,4 +1701,42 @@ func TestEmptyGroupChoiceIsNotOfferedWhenTheGroupKeepsAHost(t *testing.T) {
 	if state.hostGroupIndex("Team/Prod") < 0 || len(state.hosts) != 2 || state.hosts[1].Group != "Team/Prod" {
 		t.Fatalf("folder or remaining host changed: hosts=%+v groups=%+v", state.hosts, state.hostGroups)
 	}
+}
+
+func TestHostListAccountColumnAndNarrowFallback(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	const account = "user-test"
+	state.hosts[0].User = account
+	state.syncVisible()
+	var canvas gfx.Canvas
+	check := func(width float32, column, visible bool) {
+		t.Helper()
+		canvas.Reset()
+		state.Paint(&canvas, gfx.Size{Width: width, Height: 820})
+		canvas.RunAfterPaint()
+		var count int
+		var header, cell float32
+		for _, text := range canvas.Texts() {
+			if text.Value == state.messages.FieldUser {
+				header = text.Bounds.X
+			}
+			if text.Value == account {
+				count++
+				cell = text.Bounds.X
+			}
+		}
+		if (header != 0) != column || visible && (count != 1 || column && cell != header) || !visible && count != 0 {
+			t.Fatalf("width %v account column x=%v, cell x=%v, occurrences %d", width, header, cell, count)
+		}
+	}
+	check(1600, true, true)
+	check(700, false, true)
+	state.hostPrivacy = hostPrivacyState{enabled: true, maskUser: true}
+	check(1600, true, false)
+	check(700, false, false)
+	state.hostPrivacy.enabled = false
+	state.hostFields.hideUser = true
+	state.hostFields = hostListFieldsFromHidden(state.hostFields.hidden())
+	check(1600, false, false)
+	check(700, false, false)
 }

@@ -288,10 +288,11 @@ func TestLinuxWatchdogOutlastsSlowGPUProbes(t *testing.T) {
 	if graceSeconds <= 0 {
 		t.Fatal("the GPU probe timeout has no kill grace")
 	}
-	// One sample runs the NVIDIA query and the ROCm fallback under gpu_timeout
-	// and the compute-process query under gpu_proc_timeout, in sequence, each
-	// waiting out its timeout and then its kill grace.
-	probes := time.Duration(2*(querySeconds+graceSeconds)+(processSeconds+graceSeconds)) * time.Second
+	// One sample runs the NVIDIA, ROCm and Iluvatar queries (the Iluvatar query
+	// is retried when its power field name does not match) under gpu_timeout
+	// and the NVIDIA and Iluvatar process queries under gpu_proc_timeout, in
+	// sequence, each waiting out its timeout and then its kill grace.
+	probes := time.Duration(4*(querySeconds+graceSeconds)+2*(processSeconds+graceSeconds)) * time.Second
 	for _, seconds := range []int{1, 2, 5, 10, 30, 60} {
 		interval := time.Duration(seconds) * time.Second
 		first, next := linuxWatchdog(interval)
@@ -300,6 +301,38 @@ func TestLinuxWatchdogOutlastsSlowGPUProbes(t *testing.T) {
 		}
 		if first <= probes {
 			t.Fatalf("interval %ds: first watchdog %v does not outlast %v of probes", seconds, first, probes)
+		}
+	}
+}
+
+// A slow WMI service can make every query in a Windows sample wait out its
+// timeout, and the first query of a fresh shell can also wait for WMI itself
+// to start. The watchdog must outlast a full loop of timed queries plus the
+// cold-start allowance, and the script's timeout must come from the same
+// constant the budget uses.
+func TestWindowsWatchdogOutlastsWMIQueries(t *testing.T) {
+	script := windowsMonitorScript(2)
+	timeouts := regexp.MustCompile(`-OperationTimeoutSec ([0-9]+)`).FindAllStringSubmatch(script, -1)
+	if len(timeouts) != 1 || strings.Count(script, "Get-CimInstance") != 1 {
+		t.Fatal("the sampler must route every Get-CimInstance through Query's timeout")
+	}
+	seconds, err := strconv.Atoi(timeouts[0][1])
+	if err != nil || seconds != windowsQueryTimeoutSeconds {
+		t.Fatalf("script timeout %q does not match windowsQueryTimeoutSeconds=%d", timeouts[0][1], windowsQueryTimeoutSeconds)
+	}
+	queryCount := len(regexp.MustCompile(`Query '[^']+'`).FindAllString(script, -1))
+	if queryCount == 0 || queryCount > windowsLoopQueryCount {
+		t.Fatalf("script has %d query sites; update windowsLoopQueryCount=%d", queryCount, windowsLoopQueryCount)
+	}
+	queries := time.Duration(queryCount*seconds) * time.Second
+	for _, intervalSeconds := range []int{1, 2, 5, 10, 30, 60} {
+		interval := time.Duration(intervalSeconds) * time.Second
+		first, next := windowsWatchdog(interval)
+		if first <= firstReadingTimeout+windowsColdStartAllowance+queries {
+			t.Fatalf("interval %ds: first watchdog %v does not outlast startup and %v of queries", intervalSeconds, first, queries)
+		}
+		if next <= interval+readingTimeout+queries {
+			t.Fatalf("interval %ds: watchdog %v does not outlast %v of sleep and queries", intervalSeconds, next, interval+queries)
 		}
 	}
 }
@@ -592,5 +625,18 @@ func TestCommandPrintsReadingsOnThisHost(t *testing.T) {
 		if !ok || got.MemoryTotalBytes == 0 || got.MemoryUsedBytes > got.MemoryTotalBytes {
 			t.Fatalf("sample %d = %+v ok=%v", index, got, ok)
 		}
+	}
+}
+
+// ps counts each core as 100%, so a busy threaded process exceeds it.
+func TestDetailsKeepProcessCPUAboveOneCore(t *testing.T) {
+	details, err := parseDetails([]byte("info\t8\t0\t0\t0\t1\ttest\n" +
+		"proc\t700\t780.5\t12.0\t4096\tffmpeg\n" +
+		"proc\t100\t101.0\t1.0\t1024\tnode\n"))
+	if err != nil || len(details.Processes) != 2 {
+		t.Fatalf("processes = %+v, %v", details.Processes, err)
+	}
+	if first := details.Processes[0]; first.Name != "ffmpeg" || first.CPUPercent != 780.5 {
+		t.Errorf("first process = %+v, want ffmpeg at 780.5%%", first)
 	}
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"motty/internal/desktop"
 	"motty/internal/localshell"
 	"motty/internal/sftpclient"
 	"motty/internal/shellkind"
@@ -106,7 +107,7 @@ func (state *State) dropPanel(x, y float32) *sftpView {
 		return nil
 	}
 	view := session.files
-	if view.dialog != sftpDialogNone || view.editPath != "" || view.active().path == "" {
+	if view.dialog != sftpDialogNone || view.active().path == "" {
 		return nil
 	}
 	if view.local {
@@ -149,7 +150,8 @@ type terminalPathDrop struct {
 type terminalDrop struct {
 	session   uint32
 	bounds    gfx.Rect
-	directory string
+	directory string // empty when only the shell knows where it is
+	rz, sftp  bool
 	// desktop marks a remote desktop's picture: what is dropped on it is offered
 	// to the remote clipboard, not uploaded.
 	desktop bool
@@ -234,10 +236,15 @@ func (state *State) applyFileDropToPanel(view *sftpView, event gfx.FileDropEvent
 		}
 		return gfx.EventResult{Handled: len(event.Paths) > 0, Repaint: true}
 	}
+	return state.queueDroppedFiles(view, event.Paths, targetDir)
+}
+
+// queueDroppedFiles queues the files of one drop into targetDir.
+func (state *State) queueDroppedFiles(view *sftpView, paths []string, targetDir string) gfx.EventResult {
 	queued := 0
 	var batch []uint64
 	var firstError string
-	for _, local := range event.Paths {
+	for _, local := range paths {
 		info, err := os.Stat(local)
 		if err != nil {
 			if firstError == "" {
@@ -254,7 +261,7 @@ func (state *State) applyFileDropToPanel(view *sftpView, event gfx.FileDropEvent
 	}
 	view.recordUploadBatch(batch)
 	if queued > 0 {
-		view.status = fmt.Sprintf(state.messages.Tools.DropUploadingFmt, queued, targetDir)
+		view.status = sftpStatus{text: fmt.Sprintf(state.messages.Tools.DropUploadingFmt, queued, targetDir)}
 	}
 	if firstError != "" {
 		view.errorText = firstError
@@ -307,7 +314,11 @@ func (state *State) fileDropOnPage(event gfx.FileDropEvent) gfx.EventResult {
 		return gfx.EventResult{Handled: len(paths) > 0, Repaint: true}
 	}
 	if upload, ok := state.terminalUploadAt(event.X, event.Y); ok {
-		if state.uploadToTerminalWithRZ(upload, event.Paths) {
+		if upload.rz && state.uploadToTerminalWithRZ(upload, event.Paths) {
+			return gfx.EventResult{Handled: true, Repaint: true}
+		}
+		if session := state.interactiveOnlyTerminalAt(event.X, event.Y); session != nil {
+			state.fileOpenNotice(nil, session.Title, state.messages.SFTPErrInteractiveOnly, components.ToastError)
 			return gfx.EventResult{Handled: true, Repaint: true}
 		}
 		return gfx.EventResult{Handled: state.uploadToTerminalFolder(upload, event.Paths), Repaint: true}
@@ -318,7 +329,7 @@ func (state *State) fileDropOnPage(event gfx.FileDropEvent) gfx.EventResult {
 	}
 	if state.terminalTakesPaths(event.X, event.Y) {
 		session, _ := state.sessionByIDPointer(state.activeSessionID)
-		session.term.send([]byte(quotedPaths(event.Paths, session.wslDistro()) + " "))
+		session.sendTerminalPaths(true, event.Paths)
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	if state.recordingDropArea(event.X, event.Y) && len(event.Paths) == 1 {
@@ -332,9 +343,19 @@ func (state *State) fileDropOnPage(event gfx.FileDropEvent) gfx.EventResult {
 // be uploaded from, and where.
 func (state *State) paintTerminalDrop(canvas *gfx.Canvas) {
 	if drop := state.terminalDrop; drop.session != 0 {
-		label := fmt.Sprintf(state.messages.Tools.DropTerminalUploadFmt, drop.directory)
+		label := fmt.Sprintf(state.messages.Tools.DropTerminalUploadFmt, state.dropDirectoryLabel(drop))
 		if drop.desktop {
 			label = state.messages.Tools.DropDesktopFiles
+			if session, ok := state.sessionByIDPointer(drop.session); ok && session.desk != nil {
+				if _, ok := session.desk.session.(desktop.GuestFiles); ok {
+					label = state.messages.Tools.DropGuestFiles
+				}
+			}
+		} else if !drop.rz && !drop.sftp {
+			label = state.dropFolderGuidance(drop)
+			if drop.directory != "" {
+				label = label + " (" + drop.directory + ")"
+			}
 		}
 		state.paintSFTPDropOverlay(canvas, drop.bounds, label)
 	}
@@ -399,28 +420,75 @@ func (state *State) terminalPaneAt(x, y float32) (*Session, gfx.Rect, bool) {
 	return session, bounds, true
 }
 
-// terminalUploadAt reports the upload that files dropped at the point would
-// make: the point is on the terminal of a connected server, and the folder its
-// shell is in is known, from the shell's own report or else the one the file
-// panel shows. A container's shell sees another file system than the one the
-// upload reaches, so it is left out.
+func (state *State) dropDirectoryLabel(drop terminalDrop) string {
+	if drop.directory == "" {
+		return state.messages.Tools.DropShellFolder
+	}
+	return drop.directory
+}
+
+func (state *State) dropFolderGuidance(drop terminalDrop) string {
+	if session, ok := state.sessionByIDPointer(drop.session); ok {
+		if session.host.Protocol == protocolADB {
+			return state.messages.SFTPPickFolderTitle
+		}
+		if session.shellRZ == sshconn.RZUnknown {
+			switch {
+			case state.sftpDropRZOff:
+				return state.messages.Tools.DropEnableRZ
+			case drop.rz:
+				return state.messages.Tools.DropRZSelection
+			default:
+				return state.messages.Tools.DropNeedShellPrompt
+			}
+		}
+	}
+	return state.messages.Tools.DropChooseSFTPFolder
+}
+
+// interactiveOnlyRZ reports whether a session confined to its interactive
+// shell (and not a network device console) may try rz for a terminal drop
+// without a prior background probe: the probe is withheld by policy, and SFTP
+// is unavailable on the same connection anyway.
+func (session *Session) interactiveOnlyRZ() bool {
+	if session == nil || session.isLocal() || !session.host.isSSH() || session.host.bootTerminal() {
+		return false
+	}
+	if session.deviceConsole || session.host.DeviceConsole {
+		return false
+	}
+	return session.interactiveOnly || session.host.InteractiveOnly
+}
+
+// A nested shell may be ready for rz without reporting any directories.
+// Neither its parent's last report nor the file panel says where it is.
 func (state *State) terminalUploadAt(x, y float32) (terminalDrop, bool) {
 	session, bounds, ok := state.terminalPaneAt(x, y)
-	if !ok || session.isLocal() || !session.canBrowseFiles() || session.host.interactiveOnly() || session.conn == nil || session.phase != sshconn.PhaseConnected || session.containerCommand != "" {
+	if !ok || session.isLocal() || !session.canBrowseFiles() || session.conn == nil || session.phase != sshconn.PhaseConnected || session.containerCommand != "" {
 		return terminalDrop{}, false
 	}
-	directory := ""
-	if validSyncDirectory(session.term.reportedDirectory.Path) {
-		directory = session.term.reportedDirectory.Path
-	} else if cwd, ok := session.term.screen.WorkingDirectory(); ok {
-		directory = cwd.Path
-	} else if session.files != nil {
-		directory = session.files.path
+	if session.host.interactiveOnly() {
+		if !session.interactiveOnlyRZ() || state.sftpDropRZOff || !state.terminalDropShellReady(session, false) {
+			return terminalDrop{}, false
+		}
+		return terminalDrop{session: session.ID, bounds: bounds, rz: true}, true
 	}
-	if directory == "" {
+	t := session.term
+	drop := terminalDrop{session: session.ID, bounds: bounds}
+	rzUnknown := session.shellRZ == sshconn.RZUnknown
+	drop.rz = !state.sftpDropRZOff && (session.shellRZ == sshconn.RZAvailable || rzUnknown) && state.terminalDropShellReady(session, false)
+	if t.directoryConfirmed && validSyncDirectory(t.reportedDirectory.Path) {
+		drop.directory = t.reportedDirectory.Path
+		// A manual child reports only folders, so a fresh parent prompt
+		// restores the login account. A configured login command can give a
+		// different user the same prompt markers as the SSH login.
+		sharedLogin := t.injection.sharedToken && (hasLoginCommand(session.host.LoginCommand) || t.inheritedLogin)
+		drop.sftp = !t.injection.childDirectory && !sharedLogin && !t.commandActive
+	}
+	if !drop.rz && !rzUnknown && t.reportedDirectory.Path == "" && session.files == nil {
 		return terminalDrop{}, false
 	}
-	return terminalDrop{session: session.ID, bounds: bounds, directory: directory}, true
+	return drop, true
 }
 
 // probeShellRZ asks the host whether the shell can run rz, so files dropped on
@@ -430,22 +498,24 @@ func (state *State) probeShellRZ(session *Session) {
 	if session == nil || session.isLocal() || session.conn == nil || session.containerCommand != "" {
 		return
 	}
-	prober, ok := session.conn.(interface{ ProbeRZ(context.Context) bool })
+	prober, ok := session.conn.(interface {
+		ProbeRZ(context.Context) sshconn.RZAvailability
+	})
 	if !ok {
 		return
 	}
 	id, conn := session.ID, session.conn
-	session.shellRZAvailable, session.shellRZProbed = false, false
+	session.shellRZ = sshconn.RZNotProbed
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		available := prober.ProbeRZ(ctx)
+		availability := prober.ProbeRZ(ctx)
 		state.aiPost(func(state *State) {
 			current, ok := state.sessionByIDPointer(id)
 			if !ok || current.conn != conn || current.term == nil {
 				return
 			}
-			current.shellRZAvailable, current.shellRZProbed = available, true
+			current.shellRZ = availability
 		})
 	}()
 }
@@ -459,7 +529,7 @@ func (state *State) terminalDropShellReady(session *Session, armed bool) bool {
 	if t == nil || t.shell == nil || t.ended || session.containerCommand != "" ||
 		t.exec != nil || session.transfer.phase != transferNone ||
 		(!armed && (t.transferHoldsInput || session.rzsz != nil)) ||
-		t.injection.holding() || t.login.running || t.login.line != "" ||
+		t.injection.holding() || t.login.running || t.login.hasNext() ||
 		t.pasteQueue.active || t.screen.Modes().AltScreen || t.screen.KeyboardFlags() != 0 {
 		return false
 	}
@@ -469,25 +539,40 @@ func (state *State) terminalDropShellReady(session *Session, armed bool) bool {
 	if (t.commandReporting || t.folderIntegrationSeen) && t.promptIdle() && !t.promptDirty {
 		return true
 	}
+	// A gateway menu can take a selection key and open the target shell
+	// without an Enter to submit a line, so promptDirty stays set. The
+	// screen row proof below is about the current prompt: it may accept a
+	// redrawn prompt only after the key, never the row the key was typed at.
+	if t.promptDirty && !t.promptDrawnAfterInput() {
+		return false
+	}
 	return t.execQuiet(false) && t.idleNestedShellPrompt(state.now())
+}
+
+// promptDrawnAfterInput reports whether the live cursor row has changed since
+// the latest input was sent. A new shell prompt moves to another row or
+// redraws its content; a key still waiting for the remote to act on leaves
+// the row as it was.
+func (t *terminal) promptDrawnAfterInput() bool {
+	id, version := t.screen.LiveCursorStamp()
+	return id != t.inputLineID || version != t.inputLineVersion
 }
 
 // uploadToTerminalWithRZ sends dropped files with rz in the terminal's shell,
 // so they are written as the shell's current user wherever that user may be
-// (after su, for instance). It reports false when the drop should take the
-// SFTP path instead: the setting is off, the host has no rz, the shell is not
-// at a prompt, a dropped item is a folder or too large, or the job could not
-// be armed.
+// (after su, for instance). A folder, oversized file or failed start can
+// still use SFTP if the login shell confirmed its destination.
 func (state *State) uploadToTerminalWithRZ(upload terminalDrop, paths []string) bool {
 	session, ok := state.sessionByIDPointer(upload.session)
-	if !ok || state.sftpDropRZOff || session.containerCommand != "" ||
-		!session.shellRZProbed || !session.shellRZAvailable || !state.terminalDropShellReady(session, false) {
+	if !ok {
 		return false
 	}
 	if len(paths) == 0 || len(paths) > maxSendFiles {
 		return false
 	}
-	command, err := rzszShellCommand(true, upload.directory, false)
+	// Let rz inherit the live cwd. A cached path can belong to a suspended
+	// parent shell, and cd would also change the user's working directory.
+	command, err := rzszShellCommand(true, "", false)
 	if err != nil {
 		return false
 	}
@@ -519,7 +604,7 @@ func (state *State) uploadToTerminalWithRZ(upload terminalDrop, paths []string) 
 		sessionID:     session.ID,
 		upload:        true,
 		drop:          true,
-		dropDirectory: upload.directory,
+		dropDirectory: state.dropDirectoryLabel(upload),
 		dropTotal:     len(paths),
 		sources:       opened,
 		engine:        zmodem.NewSender(files, zmodem.SendOptions{}),
@@ -538,12 +623,22 @@ func (state *State) uploadToTerminalFolder(upload terminalDrop, paths []string) 
 	if !ok {
 		return false
 	}
-	if session.files == nil {
+	if !upload.sftp {
+		state.fileOpenNotice(nil, session.Title, state.dropFolderGuidance(upload), components.ToastWarning)
+		return true
+	}
+	if session.files == nil || session.files.worker == nil {
 		state.openSFTP(session)
 	}
 	view := session.files
 	if view == nil || view.worker == nil {
 		state.status = state.messages.SFTPUnavailable
+		return false
+	}
+	// The terminal's folder is a path on the host. While the panel shows a
+	// container, an upload there would reach the container's copy of that path.
+	if view.container {
+		state.fileOpenNotice(nil, session.Title, state.messages.SFTPWindow.ContainerTerminalDropUnsupported, components.ToastWarning)
 		return false
 	}
 	// The person is at the terminal and will type next, so the transfer center
@@ -639,7 +734,7 @@ func (state *State) terminalTakesPaths(x, y float32) bool {
 		return false
 	}
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
-	return ok && session.isLocal() && session.term != nil && session.term.shell != nil
+	return ok && session.isLocal() && (session.containerCommand == "" || session.commandSeesHostFiles) && session.term != nil && session.term.shell != nil
 }
 
 // clearDrop ends a hover over the panel or a terminal and reports whether

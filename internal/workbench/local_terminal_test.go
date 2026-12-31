@@ -1,6 +1,8 @@
 package workbench
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,14 +11,28 @@ import (
 	"testing"
 	"time"
 
+	"motty/internal/i18n"
 	"motty/internal/localshell"
 	"motty/internal/remotestats"
+	"motty/internal/remotetools"
 	"motty/internal/sshconn"
 	"motty/internal/systemproxy"
 
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 )
+
+func TestShellFailureLineNamesUnsupportedPseudoConsole(t *testing.T) {
+	state := &State{messages: i18n.For(i18n.English)}
+	unsupported := fmt.Errorf("wrapped: %w", localshell.ErrPseudoConsoleUnsupported)
+	if got, want := state.shellFailureLine(unsupported), state.messages.ConnLocalShellUnsupported; got != want {
+		t.Fatalf("unsupported ConPTY failure = %q, want %q", got, want)
+	}
+	other := errors.New("program missing")
+	if got, want := state.shellFailureLine(other), fmt.Sprintf(state.messages.ConnShellFailedFmt, other); got != want {
+		t.Fatalf("other shell failure = %q, want %q", got, want)
+	}
+}
 
 func TestLocalShellOpeningDoesNotBlockTheWindow(t *testing.T) {
 	conn := newLocalConn("shell", networkProxyDirect)
@@ -79,9 +95,9 @@ func TestInitialLocalRestorePublishesTextInputBeforeTheFirstWindowWake(t *testin
 		t.Fatal(err)
 	}
 	var input strings.Builder
-	for _, e := range session.term.recording.events {
+	for i, e := range session.term.recording.events {
 		if e.direction == terminalRecordingInput {
-			input.Write(e.data)
+			input.Write(session.term.recording.eventData(i))
 		}
 	}
 	if got := input.String(); got != "你" {
@@ -148,6 +164,18 @@ func TestLocalTerminalRunsAShellOnThisComputerWithoutDialing(t *testing.T) {
 	localShellOutput(t, state, session, "local-42")
 }
 
+func TestLocalTerminalGetsVaultSSHAgentEnvironment(t *testing.T) {
+	conn := newLocalConn("/bin/sh", networkProxyDirect)
+	conn.sshAgentAddress = "/tmp/motty-agent.sock"
+	if got := conn.shellConfig(sshconn.ShellConfig{}, "linux").Env; !slices.Contains(got, "SSH_AUTH_SOCK=/tmp/motty-agent.sock") {
+		t.Fatalf("local shell environment = %q", got)
+	}
+	conn.shell = localshell.WSLShell("Ubuntu")
+	if got := conn.shellConfig(sshconn.ShellConfig{}, "windows").Env; got != nil {
+		t.Fatalf("WSL shell inherited a host agent socket: %q", got)
+	}
+}
+
 func TestLocalTerminalNetworkProxyEnvironment(t *testing.T) {
 	direct := newLocalConn("", networkProxyDirect)
 	direct.lookupSystemProxy = func() systemproxy.Settings {
@@ -189,15 +217,152 @@ func TestLocalTerminalNetworkProxyEnvironment(t *testing.T) {
 	}
 }
 
-func TestLocalTerminalOffersTheMonitorButNoRemoteOnlyTools(t *testing.T) {
+func TestLocalContainerShellConfig(t *testing.T) {
+	unix := newLocalConn("/bin/zsh", networkProxyDirect)
+	config := unix.shellConfig(sshconn.ShellConfig{Command: "docker exec -it web sh"}, "darwin")
+	if config.Shell != "/bin/sh" || !slices.Equal(config.Args, []string{"-c", "exec docker exec -it web sh"}) {
+		t.Fatalf("unix container shell config = %q %q", config.Shell, config.Args)
+	}
+
+	win := newLocalConn("powershell.exe", networkProxyDirect)
+	win.args = []string{"-NoLogo"}
+	config = win.shellConfig(sshconn.ShellConfig{Command: "docker exec -it web sh"}, "windows")
+	if config.Shell != "powershell.exe" || !slices.Equal(config.Args, []string{"-NoProfile", "-Command", "docker exec -it web sh"}) || len(config.UserArgs) != 0 {
+		t.Fatalf("windows container shell config = %q %q userArgs=%q", config.Shell, config.Args, config.UserArgs)
+	}
+
+	dockerExe := `C:\Program Files\Docker\Docker\resources\bin\docker.exe`
+	argv := []string{dockerExe, "exec", "-it", "0123456789ab", "sh", "-c", "echo it's ok"}
+	config = win.shellConfig(sshconn.ShellConfig{Command: `docker exec -it 0123456789ab sh -c 'echo it'\''s ok'`, CommandArgv: argv}, "windows")
+	if config.Shell != dockerExe || !slices.Equal(config.Args, argv[1:]) || len(config.UserArgs) != 0 {
+		t.Fatalf("windows direct container shell config = %q %q userArgs=%q", config.Shell, config.Args, config.UserArgs)
+	}
+}
+
+func TestLocalContainerShellOpensContainerFilesystemFirst(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local container files require a POSIX host")
+	}
+	hostHome := localFixture(t)
+	t.Setenv("HOME", hostHome)
+	state, source := openLocal(t)
+	state.Wake()
+	source.term.live = true
+
+	// A fake container engine that fails with a distinct error so we verify
+	// that opening Files targets the container (never the host home directory)
+	// and surfaces container connection errors in the panel.
+	fakeEngine := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(fakeEngine, []byte("#!/bin/sh\necho 'container local-demo is not running' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write fake engine: %v", err)
+	}
+	target := sftpContainerTarget{
+		id:   "0123456789abcdef",
+		name: "local-demo",
+		engine: sftpContainerEngine{
+			program: fakeEngine,
+			runtime: remotetools.RuntimeDocker,
+		},
+	}
+	if err := state.openContainerTab(source.ID, target, fakeEngine+" exec -it "+target.id+" sh"); err != nil {
+		t.Fatalf("openContainerTab: %v", err)
+	}
+	containerSession, ok := state.sessionByIDPointer(state.activeSessionID)
+	if !ok || containerSession.ID == source.ID {
+		t.Fatalf("expected new local container shell tab")
+	}
+	if containerSession.initialContainer == nil || containerSession.initialContainer.id != target.id {
+		t.Fatalf("initialContainer = %+v, want %q", containerSession.initialContainer, target.id)
+	}
+
+	state.openSFTP(containerSession)
+	view := containerSession.files
+	if view == nil || !view.container || view.local {
+		t.Fatalf("Files opened host filesystem instead of container: %+v", view)
+	}
+	if containerSession.filesContainer == nil || containerSession.filesContainer.id != target.id {
+		t.Fatalf("filesContainer = %+v, want %q", containerSession.filesContainer, target.id)
+	}
+	if containerSession.initialContainer != nil {
+		t.Fatal("initialContainer should be consumed on first open")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		state.Wake()
+		if view.errorText != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(view.errorText, "container local-demo is not running") {
+		t.Fatalf("container connection error not surfaced in Files panel: errorText=%q", view.errorText)
+	}
+}
+
+func TestContainerSupportForLocalSessions(t *testing.T) {
+	state := &State{}
+	local := &Session{
+		host: Host{Protocol: protocolLocal, System: sshconn.SystemDarwin},
+		conn: newLocalConn("/bin/zsh", networkProxyDirect),
+	}
+	if !containerShellSupported(local) || !state.sessionContainerSupported(local) {
+		t.Fatal("local POSIX terminal should support container shells and files")
+	}
+	remoteWindows := &Session{
+		host: Host{Protocol: protocolSSH, System: sshconn.SystemWindows},
+		conn: &fakeConn{},
+	}
+	if containerShellSupported(remoteWindows) || state.sessionContainerSupported(remoteWindows) {
+		t.Fatal("remote Windows host should not offer POSIX container shells or files")
+	}
+	localWindows := &Session{
+		host: Host{Protocol: protocolLocal, System: sshconn.SystemWindows},
+		conn: newLocalConn("powershell.exe", networkProxyDirect),
+	}
+	if !containerShellSupported(localWindows) {
+		t.Fatal("local Windows terminal should support container shells through PowerShell")
+	}
+	if state.sessionContainerSupported(localWindows) {
+		t.Fatal("local Windows terminal should not offer POSIX container files")
+	}
+	localWSL := &Session{
+		host: Host{Protocol: protocolWSL, Address: "Ubuntu", System: sshconn.SystemWindows},
+		conn: newLocalConn(localshell.WSLShell("Ubuntu"), networkProxyDirect),
+	}
+	if !containerShellSupported(localWSL) {
+		t.Fatal("WSL terminal should support container shells")
+	}
+	if state.sessionContainerSupported(localWSL) {
+		t.Fatal("WSL terminal should not use host /bin/sh local container files executor")
+	}
+
+	localContainer := &Session{
+		host:             Host{Protocol: protocolLocal, System: sshconn.SystemDarwin},
+		conn:             newLocalConn("/bin/zsh", networkProxyDirect),
+		containerCommand: "docker exec -it web sh",
+		term:             &terminal{shell: &fakeShell{}},
+	}
+	if sftpPathDropAllowed(true, localContainer) {
+		t.Fatal("local container shell must not accept host file paths")
+	}
+	if !sftpPathDropAllowed(false, localContainer) {
+		t.Fatal("local container shell should accept container file paths")
+	}
+	if state.canPasteImage(localContainer) {
+		t.Fatal("local container shell must not paste host-cached image paths")
+	}
+}
+
+func TestLocalTerminalOffersTheMonitorAndContainerTools(t *testing.T) {
 	state, session := openLocal(t)
 	state.Wake()
 	session.term.live = true
 	if _, _, offered := state.remoteStatsToggle(session); !offered {
 		t.Fatal("the resource monitor is not offered for this computer")
 	}
-	if state.remoteToolsOffered(session) {
-		t.Fatal("the remote tools are offered for this computer")
+	if !state.remoteToolsOffered(session) || !containerShellSupported(session) {
+		t.Fatal("the container tools are not offered for this computer")
 	}
 	// The local connection refuses every command, so a local monitor must run
 	// its own and never ask the connection to.
@@ -297,7 +462,7 @@ func TestLocalFilePanelRefreshesAfterPageSwitch(t *testing.T) {
 	if !state.activatePane(workspaceID, paneID) {
 		t.Fatal("the local tab did not come back")
 	}
-	if session.files != view || !slices.ContainsFunc(view.lfolder.rows, func(row sftpRow) bool { return row.entry.Name == "arrived.txt" }) {
+	if session.files != view || !slices.ContainsFunc(view.lfolder.rows, func(row *sftpRow) bool { return row.entry.Name == "arrived.txt" }) {
 		t.Fatalf("the retained local panel did not refresh its listing: same view=%t rows=%v", session.files == view, view.lfolder.rows)
 	}
 }

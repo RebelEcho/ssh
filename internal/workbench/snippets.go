@@ -1,8 +1,10 @@
 package workbench
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"motty/internal/configstore"
@@ -20,17 +22,26 @@ import (
 // are managed on their own page of the sidebar.
 
 type snippet struct {
-	Name    string
-	Command string
+	recordID  string
+	BoundHost string // saved host catalog ID, never a session number or a display label
+	Name      string
+	Command   string
+	Note      string // optional description, never sent to the terminal
 	// Group names the group the snippet is listed under; "" is none.
 	Group string
 	// Run presses Enter after sending, so the command runs at once.
 	Run bool
+	// Background runs the command through the connection's non-PTY command
+	// stream and shows the newest output in an auto-expiring notice.
+	Background bool
 	// Lines sends a multi-line command one line at a time, each line submitted
 	// with Enter before the next goes out, as the paste review's line-by-line
 	// choice does; Run then decides only the last line. Without it the lines go
 	// as one paste.
 	Lines bool
+	// NoBarHint suppresses the script preview on the bottom and side bars.
+	// Older snippets have no such flag and keep showing their preview.
+	NoBarHint bool
 	// Shortcut sends the snippet from the terminal; the zero chord is none. It
 	// travels with the snippet, its primary modifier read per platform.
 	Shortcut keymap.Chord
@@ -61,6 +72,8 @@ const (
 
 // snippetsHits is the place of the controls this file paints.
 var snippetsHits = tree.Feature("snippets")
+
+var backgroundSnippetRunID atomic.Uint64
 
 var (
 	hitSnippetAdd      = tree.ID(snippetsHits, "snippet-add")
@@ -101,6 +114,7 @@ var (
 	// Inline editor controls on the Snippets page.
 	hitSnippetInlineName         = tree.ID(snippetsHits, "snippet-inline-name")
 	hitSnippetInlineCommand      = tree.ID(snippetsHits, "snippet-inline-command")
+	hitSnippetInlineNote         = tree.ID(snippetsHits, "snippet-inline-note")
 	hitSnippetInlineCommandHelp  = tree.ID(snippetsHits, "snippet-inline-command-help")
 	hitSnippetInlineGroup        = tree.ID(snippetsHits, "snippet-inline-group")
 	hitSnippetInlineGroupTrigger = tree.ID(snippetsHits, "snippet-inline-group-trigger")
@@ -109,6 +123,8 @@ var (
 	hitSnippetInlineGroupScroll  = tree.ID(snippetsHits, "snippet-inline-group-scroll")
 	snippetInlineGroupScope      = tree.ID(snippetsHits, "snippet-inline-group-scope")
 	hitSnippetInlineRun          = tree.ID(snippetsHits, "snippet-inline-run")
+	hitSnippetInlineBackground   = tree.ID(snippetsHits, "snippet-inline-background")
+	hitSnippetInlineBarHint      = tree.ID(snippetsHits, "snippet-inline-bar-hint")
 	hitSnippetInlineLines        = tree.ID(snippetsHits, "snippet-inline-lines")
 	hitSnippetInlineShortcut     = tree.ID(snippetsHits, "snippet-inline-shortcut")
 	hitSnippetInlineShortcutOff  = tree.ID(snippetsHits, "snippet-inline-shortcut-clear")
@@ -122,7 +138,11 @@ var (
 )
 
 type snippetsUI struct {
-	list []snippet
+	// Records load in creation order. Keep this view separate from list, the
+	// manual order shared by the command drawer, picker and management tree.
+	created    map[string]int
+	byCreation []int
+	list       []snippet
 
 	// The page's group state: the groups there are, how many snippets each
 	// names, the list indices visible under the active filter/search, and the
@@ -143,8 +163,9 @@ type snippetsUI struct {
 	sendAt gfx.Point
 	// deleting is the snippet index plus one the delete confirmation asks about;
 	// zero means no confirmation is open.
-	deleting  int
-	moveModal snippetMoveGroupModal
+	deleting        int
+	moveModal       snippetMoveGroupModal
+	quickSaveDialog quickSaveDialog
 
 	// Directory-tree browser state on the Snippets page.
 	tree                ui.TreeState
@@ -211,6 +232,7 @@ type snippetBlankMenu struct {
 type snippetInlineDraft struct {
 	name    string
 	command string
+	note    string
 	error   string
 }
 
@@ -219,6 +241,7 @@ type snippetInlineDraft struct {
 type snippetNewDraft struct {
 	name    string
 	command string
+	note    string
 	snap    snippet
 	error   string
 }
@@ -232,12 +255,18 @@ type snippetInlineEditor struct {
 	loadedSnap     snippet
 	name           text.Editor
 	command        text.Editor
+	note           text.Editor
 	nameForm       ui.FormFieldState
 	nameField      ui.Field
 	nameBound      bool
 	commandArea    dialogArea
+	noteArea       dialogArea
 	groupPicker    components.SingleSelectState
+	groupPopup     gfx.Rect
 	groupSlot      ui.Box
+	hostChoice     string
+	hostChoices    []string
+	hostForm       ui.FormFieldState
 	iconChoice     snippetIcon
 	iconForm       ui.FormFieldState
 	iconIcons      []gfx.Icon
@@ -284,10 +313,17 @@ func cleanSnippetText(value string, limit int) string {
 // become the newline the editor shows, and a control character is dropped
 // because sending it would be a key the user never meant. It keeps the
 // surrounding space: "cd " or "ssh " is sent to be finished by hand, and a
-// leading space keeps a command out of the shell's history.
+// leading space keeps a command out of the shell's history. A tab would be a
+// completion key: one that indents a line is dropped, and one between words
+// becomes the space that keeps them apart.
 func sanitizeSnippetCommand(value string) string {
 	value = strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n")
+	lineStart := true
 	return strings.Map(func(character rune) rune {
+		if character == '\t' && !lineStart {
+			return ' '
+		}
+		lineStart = character == '\n' || lineStart && character == '\t'
 		if character < 0x20 && character != '\n' || character == 0x7f {
 			return -1
 		}
@@ -295,10 +331,10 @@ func sanitizeSnippetCommand(value string) string {
 	}, value)
 }
 
-// cleanSnippetCommand is sanitizeSnippetCommand with a damaged or old state
-// file's oversized command bounded to limit, so one bad record cannot make the
-// editor or the next save carry an arbitrarily large string.
-func cleanSnippetCommand(value string, limit int) string {
+// cleanSnippetMultiline normalizes command or note text. Only an old or
+// damaged state file needs a limit here. New edits are checked as a whole
+// record before saving so they are never silently truncated.
+func cleanSnippetMultiline(value string, limit int) string {
 	value = sanitizeSnippetCommand(value)
 	if limit > 0 && len(value) > limit {
 		value = strings.ToValidUTF8(value[:limit], "")
@@ -347,7 +383,7 @@ func (state *State) snippetNamed(chord keymap.Chord) string {
 // chordOwner says what already uses a chord: a built-in action, or a snippet
 // other than the one at skip. It is "" when the chord is free.
 func (state *State) chordOwner(chord keymap.Chord, skip int) string {
-	if state.globalToggleShortcut.Valid() && chord == state.globalToggleShortcut {
+	if state.globalToggleChoice.Valid() && chord == state.globalToggleChoice {
 		return state.messages.ShortcutGlobalToggle
 	}
 	if action := state.shortcuts.actionFor(chord); action != shortcutNone {
@@ -364,7 +400,7 @@ func (state *State) chordOwner(chord keymap.Chord, skip int) string {
 func (state *State) dropSnippetChordsTaken() {
 	for index := range state.snippets.list {
 		if chord := state.snippets.list[index].Shortcut; state.shortcuts.actionFor(chord) != shortcutNone ||
-			(state.globalToggleShortcut.Valid() && chord == state.globalToggleShortcut) {
+			(state.globalToggleChoice.Valid() && chord == state.globalToggleChoice) {
 			state.snippets.list[index].Shortcut = keymap.Chord{}
 		}
 	}
@@ -448,8 +484,16 @@ func (state *State) swapSnippetOrder(index, target int) {
 // sendSnippet types a snippet into the active terminal, and into the other panes
 // of its tab while the tab is broadcasting.
 func (state *State) sendSnippet(index int) bool {
+	if index >= 0 && index < len(state.snippets.list) && state.snippets.list[index].BoundHost != "" {
+		return state.startBoundSnippet(index, false)
+	}
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
-	if !ok || session.term == nil {
+	if !ok {
+		state.showActionWarning(state.messages.Tools.SnippetsTitle, state.messages.Tools.StatusSnippetNoTerminal)
+		return false
+	}
+	background := index >= 0 && index < len(state.snippets.list) && state.snippets.list[index].Background
+	if session.term == nil && (!background || session.conn == nil) {
 		state.showActionWarning(state.messages.Tools.SnippetsTitle, state.messages.Tools.StatusSnippetNoTerminal)
 		return false
 	}
@@ -459,9 +503,24 @@ func (state *State) sendSnippet(index int) bool {
 // sendResolvedSnippet types command into session, and into the other panes of its tab
 // while the tab is broadcasting.
 func (state *State) sendResolvedSnippet(entry snippet, command string, session *Session) bool {
+	if entry.BoundHost != "" {
+		return state.openBoundSnippet(entry, command)
+	}
+	return state.deliverSnippet(entry, command, session)
+}
+
+func (state *State) deliverSnippet(entry snippet, command string, session *Session) bool {
 	m := state.messages.Tools
+	if entry.Background {
+		if session == nil || session.conn == nil {
+			state.showActionWarning(m.SnippetsTitle, m.StatusSnippetNotConnected)
+			return false
+		}
+		state.startBackgroundSnippet(session.conn, entry.Name, session.Title, command)
+		return true
+	}
 	if entry.Lines && strings.Contains(command, "\n") {
-		if !state.startPasteQueue(session, splitPasteLines(command), pasteOptions{submitLast: entry.Run, gap: pasteLineGap}) {
+		if !state.startPasteQueue(session, splitPasteLines(command), pasteOptions{submitLast: entry.Run, gap: pasteLineGap, isolated: entry.BoundHost != ""}) {
 			state.showActionWarning(m.SnippetsTitle, m.StatusSnippetNotConnected)
 			return false
 		}
@@ -472,12 +531,80 @@ func (state *State) sendResolvedSnippet(entry snippet, command string, session *
 	if entry.Run {
 		input = append(input, '\r')
 	}
-	if !state.typed(session, input) {
+	if !state.sendPasteInput(session, input, entry.BoundHost != "") {
 		state.showActionWarning(m.SnippetsTitle, m.StatusSnippetNotConnected)
 		return false
 	}
 	state.status = fmt.Sprintf(m.StatusSnippetSentFmt, entry.Name, session.Title)
 	return true
+}
+
+// startBackgroundSnippet uses the connection's command stream directly. It
+// does not type into the terminal, so shell commands are independent of the
+// visible terminal's input mode. Connections without command execution support
+// return their normal unsupported-operation error.
+func (state *State) startBackgroundSnippet(conn Connection, name, title, command string) {
+	m := state.messages.Tools
+	runID := backgroundSnippetRunID.Add(1)
+	noticeTitle := fmt.Sprintf("%s #%d  %s (%s)", m.SnippetsTitle, runID, name, title)
+	runSummary := fmt.Sprintf(m.SnippetBGRunFmt, name, title)
+	state.fileNotices.update(noticeTitle, snippetBackgroundNotice(runSummary, nil), components.ToastInfo)
+	go func() {
+		ctx := context.Background()
+		tail := make([]string, 0, 4)
+		lastPublished := time.Time{}
+		publish := func(force bool) {
+			now := time.Now()
+			if !force && !lastPublished.IsZero() && now.Sub(lastPublished) < 250*time.Millisecond {
+				return
+			}
+			lastPublished = now
+			detail := snippetBackgroundNotice(runSummary, tail)
+			state.aiPost(func(state *State) {
+				state.fileNotices.update(noticeTitle, detail, components.ToastInfo)
+			})
+		}
+		stream := conn.StreamCommand
+		if tolerant, ok := conn.(interface {
+			StreamCommandSkippingLongLines(context.Context, string, int, func([]byte) bool) error
+		}); ok {
+			stream = tolerant.StreamCommandSkippingLongLines
+		}
+		err := stream(ctx, command, 16<<10, func(line []byte) bool {
+			value := strings.TrimSpace(string(line))
+			if value == "" {
+				return true
+			}
+			runes := []rune(value)
+			if len(runes) > 32 {
+				value = string(runes[:32]) + "…"
+			}
+			if len(tail) == 4 {
+				tail = tail[1:]
+			}
+			tail = append(tail, value)
+			publish(false)
+			return true
+		})
+		publish(true)
+		state.aiPost(func(state *State) {
+			if err != nil {
+				state.fileNotices.update(noticeTitle, snippetBackgroundNotice(fmt.Sprintf(state.messages.Tools.SnippetBGFailedFmt, name, err), tail), components.ToastError)
+				return
+			}
+			state.fileNotices.update(noticeTitle, snippetBackgroundNotice(fmt.Sprintf(state.messages.Tools.SnippetBGDoneFmt, name, title), tail), components.ToastSuccess)
+		})
+	}()
+}
+
+func snippetBackgroundNotice(summary string, tail []string) string {
+	if runes := []rune(summary); len(runes) > 80 {
+		summary = string(runes[:79]) + "…"
+	}
+	if len(tail) == 0 {
+		return summary
+	}
+	return summary + "\n" + strings.Join(tail, "\n")
 }
 
 // sendSnippetTo types a snippet into session, and into the other panes of its tab
@@ -505,10 +632,15 @@ func (state *State) sendSnippetFromPage(index int, at gfx.Point) {
 	if index < 0 || index >= len(state.snippets.list) {
 		return
 	}
+	if state.snippets.list[index].BoundHost != "" {
+		state.startBoundSnippet(index, true)
+		return
+	}
+	background := state.snippets.list[index].Background
 	var only *Session
 	terminals := 0
 	for i := range state.sessions {
-		if state.sessions[i].term != nil {
+		if state.sessions[i].term != nil || background && state.sessions[i].conn != nil {
 			only = &state.sessions[i]
 			terminals++
 		}
@@ -519,27 +651,39 @@ func (state *State) sendSnippetFromPage(index int, at gfx.Point) {
 	case terminals == 1:
 		state.sendSnippetPicked(index, only)
 	default:
-		state.snippetMenu = snippetMenu{open: true, pick: true, index: index, name: state.snippets.list[index].Name, at: at}
+		state.snippetMenu = snippetMenu{open: true, pick: true, index: index, recordID: state.snippets.list[index].recordID, at: at}
 	}
 }
 
 // sendSnippetPicked sends to session and shows its terminal.
 func (state *State) sendSnippetPicked(index int, session *Session) {
-	if index < 0 || index >= len(state.snippets.list) {
+	if index < 0 || index >= len(state.snippets.list) || session == nil {
 		return
 	}
 	entry := state.snippets.list[index]
+	if entry.Background && session.conn == nil {
+		state.showActionWarning(state.messages.Tools.SnippetsTitle, state.messages.Tools.StatusSnippetNotConnected)
+		return
+	}
+	if !entry.Background && session.term == nil {
+		state.showActionWarning(state.messages.Tools.SnippetsTitle, state.messages.Tools.StatusSnippetNoTerminal)
+		return
+	}
 	if snippetHasVariables(entry.Command) {
 		state.openSnippetVariablesDialog(index, session.ID, true)
 		return
 	}
 	if state.sendResolvedSnippet(entry, entry.Command, session) {
-		state.ActivatePane(session.ID)
-		state.setActiveSection(sectionTerminal)
+		if !entry.Background {
+			state.ActivatePane(session.ID)
+			state.setActiveSection(sectionTerminal)
+		}
 		// The page had the keyboard, and the page is what the click was on. The
 		// terminal is now on screen, so ask the next paint for its keyboard;
 		// otherwise the command arrives but typing goes nowhere until a click.
-		state.returnKeyboardToTerminal()
+		if !entry.Background {
+			state.returnKeyboardToTerminal()
+		}
 	}
 }
 

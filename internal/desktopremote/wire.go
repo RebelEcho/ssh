@@ -25,12 +25,14 @@ type Request struct {
 	TunnelRelay           string           `json:"tunnel_relay,omitempty"`
 	Encrypted             bool             `json:"encrypted,omitempty"`
 	Clipboard             bool             `json:"clipboard,omitempty"`
+	ShowLocalPointer      bool             `json:"show_local_pointer,omitempty"`
 	ColorDepth            int              `json:"color_depth,omitempty"`
 	Encoding              desktop.Encoding `json:"encoding,omitempty"`
 	Width                 int              `json:"width,omitempty"`
 	Height                int              `json:"height,omitempty"`
 	Scale                 float32          `json:"scale,omitempty"`
 	Console               bool             `json:"console,omitempty"`
+	AlternateShell        string           `json:"alternate_shell,omitempty"`
 	StandardSecurity      bool             `json:"standard_security,omitempty"`
 	AllowStandardSecurity bool             `json:"allow_standard_security,omitempty"`
 	TLSOnly               bool             `json:"tls_only,omitempty"`
@@ -98,10 +100,13 @@ type Message struct {
 	Text       string            `json:"text,omitempty"`
 	Active     bool              `json:"active,omitempty"`
 	Shared     bool              `json:"shared,omitempty"`
+	KeepLocal  bool              `json:"keep_local,omitempty"`
 	ColorDepth int               `json:"color_depth,omitempty"`
 	Encoding   desktop.Encoding  `json:"encoding,omitempty"`
 	LockKeys   desktop.LockKeys  `json:"lock_keys,omitempty"`
 	Bells      int               `json:"bells,omitempty"`
+
+	CanRefreshFrame bool `json:"can_refresh_frame,omitempty"`
 }
 
 // Control operations.
@@ -119,6 +124,7 @@ const (
 	OpSetClipboard = "set_clipboard"
 	OpActive       = "active"
 	OpQuality      = "quality"
+	OpRefreshFrame = "refresh_frame"
 	OpLockKeys     = "lock_keys"
 	OpShared       = "shared"
 	OpBell         = "bell"

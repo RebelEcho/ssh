@@ -13,10 +13,134 @@ import (
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/headless"
+	"golang.org/x/crypto/ssh"
 	"motty/internal/i18n"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
 )
+
+func TestSFTPOwnedTabRecoversAfterTerminalReconnect(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		refused         bool
+		sharingDisabled bool
+	}{
+		{name: "reuse the reconnected terminal"},
+		{name: "server requires a separate transport", refused: true},
+		{name: "connection sharing is off", sharingDisabled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			world, options := newSharingWorld(t)
+			options.Invalidate = func() {}
+			state := newTestState(t, options)
+			t.Cleanup(state.Close)
+			if test.sharingDisabled {
+				state.shareConnections = shareConnectionsOff
+			}
+			host := state.hosts[0]
+			const directory = "/home/test/docs"
+
+			state.openHostSFTPWindow(host)
+			workspace := state.sftpWorkspace
+			tab := workspace.visibleTabOn(1)
+			first := world.conns[0]
+			first.sftp = &workbenchSFTPRemote{cwd: directory}
+			first.set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+			waitSFTPWorkspace(t, state, func() bool { return !tab.view.busy && tab.view.path == directory })
+
+			state.openHostSession(host)
+			terminal := world.conns[1]
+			terminal.set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+			state.Wake()
+			if len(world.shared) != 0 || !tab.connected() {
+				t.Fatal("connecting the terminal disturbed an online file tab")
+			}
+			disconnectEstablished(first, state)
+			disconnectEstablished(terminal, state)
+			if tab.connected() {
+				t.Fatal("file tab is still online after its connection dropped")
+			}
+
+			// The new file only exists in the next connection's view of the
+			// original directory. Keeping stale rows or opening the home
+			// directory instead cannot satisfy the check below.
+			next := &workbenchSFTPRemote{
+				cwd: "/home/test",
+				entries: map[string][]os.FileInfo{
+					directory: {workbenchFileInfo{name: "after-reconnect.txt"}},
+				},
+			}
+			world.lentSFTP = next
+			if test.refused {
+				world.lentSFTPErr = &ssh.OpenChannelError{Reason: ssh.Prohibited}
+			}
+			state.reconnect(&state.sessions[0])
+			world.conns[2].set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+			wantDials, wantShares := 3, 1
+			if test.sharingDisabled {
+				wantShares = 0
+			}
+			if test.refused || test.sharingDisabled {
+				wantDials = 4
+				waitSFTPWorkspace(t, state, func() bool { return len(world.conns) == 4 })
+				world.conns[3].sftp = next
+				world.conns[3].set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+			}
+			waitSFTPWorkspace(t, state, func() bool {
+				return !tab.view.busy && len(tab.view.rows) == 1
+			})
+			if workspace.visibleTabOn(1) != tab || tab.view.path != directory ||
+				tab.view.rows[0].entry.Name != "after-reconnect.txt" || workspace.refreshDisabled(1) {
+				t.Fatal("the existing file tab did not restore its directory and refresh control")
+			}
+			if len(world.shared) != wantShares || len(world.conns) != wantDials {
+				t.Fatalf("terminal reconnect total dials=%d leases=%d, want %d and %d", len(world.conns), len(world.shared), wantDials, wantShares)
+			}
+		})
+	}
+}
+
+// A file session's own SSH transport uses TCP keepalive without InteractiveOnly,
+// which would withhold the file transport itself. The saved host is unchanged,
+// and an ordinary SSH host keeps sending keepalive@openssh.com.
+func TestSFTPSessionUsesTCPKeepAliveWithoutInteractiveOnly(t *testing.T) {
+	world, options := newWorld(t)
+	options.Invalidate = func() {}
+	state := newTestState(t, options)
+	t.Cleanup(state.Close)
+	before := state.hosts[0]
+	parsed, err := parseConnection("sftp://deploy:ticket@prod.example.com:22")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.connectParsed(parsed)
+	if len(world.configs) != 1 {
+		t.Fatalf("sftp session dialed %d connections, want 1", len(world.configs))
+	}
+	config := world.configs[0]
+	if config.InteractiveOnly || config.DeviceConsole {
+		t.Fatalf("sftp session config = %+v, want file transport available", config)
+	}
+	if config.KeepAlive.Interval <= 0 || !config.KeepAlive.UseTCP || !config.KeepAlive.SendIgnore || config.KeepAlive.CountMax == nil {
+		t.Fatalf("sftp session keepalive = %+v, want TCP probes and idle SSH traffic", config.KeepAlive)
+	}
+	after := state.hosts[0]
+	if after.tcpKeepAlive || after.InteractiveOnly != before.InteractiveOnly || after.ProbesRefused != before.ProbesRefused {
+		t.Fatalf("sftp session changed the saved host: before %+v, after %+v", before, after)
+	}
+
+	world, options = newWorld(t)
+	options.Invalidate = func() {}
+	ordinary := newTestState(t, options)
+	t.Cleanup(ordinary.Close)
+	openHost(ordinary)
+	if len(world.configs) != 1 {
+		t.Fatalf("ordinary terminal dialed %d connections, want 1", len(world.configs))
+	}
+	if world.configs[0].KeepAlive.UseTCP || world.configs[0].KeepAlive.SendIgnore {
+		t.Fatalf("ordinary SSH host keepalive = %+v, want SSH global requests", world.configs[0].KeepAlive)
+	}
+}
 
 func TestSFTPlinkWithPasswordDoesNotBorrowConnectedSession(t *testing.T) {
 	world, options := newSharingWorld(t)
@@ -305,6 +429,171 @@ func TestSFTPWorkspaceTerminalEntryReuseAndNoDuplicateTopTabs(t *testing.T) {
 	}
 }
 
+func TestSFTPWorkspaceDeleteRefreshesReturningFilesPanel(t *testing.T) {
+	state, source, w, _, tab, _, _ := openSFTPWorkspaceFixture(t)
+	panel := source.files
+	panel.selectRow(sftpRowIndex(t, panel, "docs"), 0)
+	tab.view.selectRow(sftpRowIndex(t, tab.view, "notes.txt"), 0)
+	w.fileAction(1, hitSFTPDelete)
+	w.click(hitSFTPDialogSubmit)
+	waitSFTPWorkspace(t, state, func() bool { return !tab.view.deletingRemote() && !tab.view.hasEntry("notes.txt") })
+
+	if !state.activateTopTab(0) {
+		t.Fatal("could not return to the terminal")
+	}
+	waitSFTPWorkspace(t, state, func() bool { return len(panel.prefetching) == 0 })
+	if panel.hasEntry("notes.txt") {
+		t.Fatal("the terminal files panel still shows the file deleted in the transfer workspace")
+	}
+	if !panel.rows[sftpRowIndex(t, panel, "docs")].selected {
+		t.Fatal("refreshing the files panel lost the selection")
+	}
+}
+
+func TestSFTPPinnedTabReturnReadsPanelOnce(t *testing.T) {
+	state, source, _, remote := openTestSFTP(t)
+	panel := source.files
+	state.sftpPinnedTab = true
+	state.Click(hitPinnedSFTP)
+	if state.activeSection != sectionSFTP || panel.worker != nil {
+		t.Fatal("the pinned transfer tab did not suspend the idle files panel")
+	}
+	before := remote.readCount(panel.path)
+	if !state.activateTopTab(0) {
+		t.Fatal("could not return to the terminal")
+	}
+	waitSFTPWorkspace(t, state, func() bool { return panel.worker != nil && len(panel.prefetching) == 0 })
+	if reads := remote.readCount(panel.path) - before; reads != 1 {
+		t.Fatalf("returning to the terminal listed %q %d times, want once", panel.path, reads)
+	}
+}
+
+func TestSFTPConfirmCloseRefreshesFilesPanel(t *testing.T) {
+	confirmClose := func(t *testing.T, state *State) {
+		t.Helper()
+		state.Click(hitPinnedSFTPClose)
+		if state.modal != modalForm {
+			t.Fatal("closing File transfer did not ask for confirmation")
+		}
+		state.Click(hitFormSubmit)
+		if state.activeSection != sectionTerminal || state.modal != modalNone {
+			t.Fatal("confirming close did not return to the terminal")
+		}
+	}
+
+	t.Run("local", func(t *testing.T) {
+		state, source, _, _ := openTestSFTP(t)
+		dir := localFixture(t)
+		panel := openLocalPane(t, state, source, dir)
+		state.sftpPinnedTab = true
+		state.Click(hitPinnedSFTP)
+		if err := os.Remove(filepath.Join(dir, "report.txt")); err != nil {
+			t.Fatal(err)
+		}
+		before := panel.localSeq
+		confirmClose(t, state)
+		if panel.localSeq != before+1 || panel.lfolder.hasEntry("report.txt") {
+			t.Fatal("the local panel should refresh once after confirmation")
+		}
+	})
+
+	for _, name := range []string{"live", "suspended"} {
+		t.Run(name, func(t *testing.T) {
+			state, source, _, remote := openTestSFTP(t)
+			panel := source.files
+			if name == "suspended" {
+				state.sftpPinnedTab = true
+				state.Click(hitPinnedSFTP)
+			} else {
+				state.openSFTPWindow(source)
+				tab := state.sftpWorkspace.visibleTabOn(1)
+				waitSFTPWorkspace(t, state, func() bool { return !tab.view.busy && tab.view.hasEntry("notes.txt") })
+			}
+			if (panel.worker == nil) != (name == "suspended") {
+				t.Fatal("unexpected panel worker state before close")
+			}
+			if err := remote.Remove(path.Join(panel.path, "notes.txt")); err != nil {
+				t.Fatal(err)
+			}
+			before := remote.readCount(panel.path)
+			confirmClose(t, state)
+			waitSFTPWorkspace(t, state, func() bool { return panel.worker != nil && len(panel.prefetching) == 0 })
+			if reads := remote.readCount(panel.path) - before; reads != 1 || panel.hasEntry("notes.txt") {
+				t.Fatalf("after confirmation: reads=%d, deleted file visible=%v", reads, panel.hasEntry("notes.txt"))
+			}
+		})
+	}
+}
+
+func TestSFTPWorkspaceDismissUnsupportedPreview(t *testing.T) {
+	state, w, _, host, dir := dualSFTPFixture(t, 1)
+	view := host.windows[0].view
+	const name = "movie.mp4"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("video"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.refresh(true)
+	dualWait(t, state, w, view, func() bool { return sftpRowNameIndex(w.folder(true).rows, name) >= 0 })
+	row := dualHit(t, view, dualRow(t, w, true, name))
+	if err := view.DoubleClick(row.X+30, row.Y+row.Height/2); err != nil {
+		t.Fatal(err)
+	}
+	dualWait(t, state, w, view, func() bool { return len(w.notices.items) == 1 })
+	if !contains(view.Texts(), state.messages.FileWindow.Unsupported) {
+		t.Fatalf("expected unsupported preview warning, got %+v", w.notices.items)
+	}
+	if err := view.ClickLabel("Close toast"); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.notices.items) != 0 || w.notices.queue.Len() != 0 {
+		t.Fatal("clicking close left the preview warning in the SFTP tab")
+	}
+}
+
+func TestSFTPWorkspaceNoticeExpiresWhileMainNoticeHasFocus(t *testing.T) {
+	state := newTestState(t, freshOptions(t))
+	state.openPinnedSFTPTabInMain()
+	w := state.sftpWorkspace
+	w.showWarningNotice("Preview", "Unsupported file")
+	state.showActionInfo("Downloads", "Complete")
+	var canvas gfx.Canvas
+	canvas.SetInteraction(gfx.ID{}, gfx.ID{}, state.fileNotices.items[0].id, true)
+	state.Paint(&canvas, gfx.Size{Width: 1200, Height: 800})
+	later := time.Now().Add(time.Minute)
+	if _, expired := state.fileNotices.queue.Expire(later); expired {
+		t.Fatal("focused main window notice expired")
+	}
+	if _, expired := w.notices.queue.Expire(later); !expired {
+		t.Fatal("focus on the main window notice paused the SFTP notice")
+	}
+}
+
+func TestSFTPWorkspaceDetachedNoticeDismissal(t *testing.T) {
+	withRemoteWindowApplication(t, func(application *app.Application, host *remoteWindowHost) {
+		state, _, _ := newModuleWindowTestState(t, application)
+		if !state.detachSFTPWorkspaceAt(nil) {
+			t.Fatal("could not open detached SFTP window")
+		}
+		w := state.sftpWorkspace
+		state.showActionInfo("Downloads", "Complete")
+		w.showWarningNotice("Preview", "Unsupported file")
+		view, err := headless.Open(host.windows[0].config, nil, headless.Options{Scale: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer view.Close()
+		if _, ok := w.notices.queue.NextDeadline(); !ok {
+			t.Fatal("detached notice has no expiry deadline")
+		}
+		if err := view.ClickLabel("Close toast"); err != nil {
+			t.Fatal(err)
+		}
+		if len(w.notices.items) != 0 || len(state.fileNotices.items) != 1 {
+			t.Fatal("closing the detached notice should leave only the main window notice")
+		}
+	})
+}
+
 func TestSFTPWorkspaceTransfersRouteToUnifiedTransferCenter(t *testing.T) {
 	state, _, w, localTab, remoteTab, remote, localDir := openSFTPWorkspaceFixture(t)
 	if err := os.WriteFile(filepath.Join(localDir, "upload.txt"), []byte("hello-ws"), 0o600); err != nil {
@@ -321,7 +610,13 @@ func TestSFTPWorkspaceTransfersRouteToUnifiedTransferCenter(t *testing.T) {
 	w.markSideSelectionChanged(0)
 	state.transfers.open = false
 
-	w.queueSelectionFromSide(0)
+	rows := state.sftpMenuRows(&localTab.session, localTab.view)
+	for i := range rows.count {
+		if entry := rows.entry(i); entry.item.ID == hitSFTPMenuRefresh && entry.chord.Key == gfx.KeyF5 {
+			t.Fatal("dual-pane menu advertises the transfer key as refresh")
+		}
+	}
+	w.key(gfx.KeyEvent{Target: sftpWindowList[0], Key: gfx.KeyF5})
 	if !state.transfers.open || !state.transfers.compact {
 		t.Fatalf("expected upload to open compact Transfer Center card, got open=%t compact=%t",
 			state.transfers.open, state.transfers.compact)
@@ -421,7 +716,6 @@ func TestSFTPWorkspaceMultiHostSamePathExternalEditIsolation(t *testing.T) {
 	waitSFTPWorkspace(t, state, func() bool {
 		return state.editForRemoteView(tabA.view, tabA.session.ID, "/etc/app.conf") != nil
 	})
-	editA := state.editForRemoteView(tabA.view, tabA.session.ID, "/etc/app.conf")
 
 	// Start external edit on Server B (/etc/app.conf) — same remote path, different host!
 	tabB.folder().selectRow(0, 0)
@@ -429,6 +723,7 @@ func TestSFTPWorkspaceMultiHostSamePathExternalEditIsolation(t *testing.T) {
 	waitSFTPWorkspace(t, state, func() bool {
 		return state.editForRemoteView(tabB.view, tabB.session.ID, "/etc/app.conf") != nil
 	})
+	editA := state.editForRemoteView(tabA.view, tabA.session.ID, "/etc/app.conf")
 	editB := state.editForRemoteView(tabB.view, tabB.session.ID, "/etc/app.conf")
 	if editA.id == editB.id {
 		t.Fatal("same remote path on two different servers collided into one externalEdit")
@@ -440,11 +735,20 @@ func TestSFTPWorkspaceMultiHostSamePathExternalEditIsolation(t *testing.T) {
 		t.Fatal("switching sub-tab dropped background external edit")
 	}
 
+	// The editor writes its local copy before the upload. Otherwise a recheck
+	// after the save can send the original file back.
+	save := func(edit *externalEdit, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(edit.local, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state.sendExternalEdit(edit, data)
+	}
 	// Save modified content for editB — must write ONLY to remoteB, never remoteA!
-	state.sendExternalEdit(editB, []byte("server=B-updated\n"))
+	save(editB, []byte("server=B-updated\n"))
 	waitSFTPWorkspace(t, state, func() bool {
 		remoteB.mu.Lock()
-		ok := bytes.Equal(remoteB.files["/etc/app.conf"], []byte("server=B-updated\n"))
+		ok := !editB.saving && bytes.Equal(remoteB.files["/etc/app.conf"], []byte("server=B-updated\n"))
 		remoteB.mu.Unlock()
 		return ok
 	})
@@ -462,10 +766,10 @@ func TestSFTPWorkspaceMultiHostSamePathExternalEditIsolation(t *testing.T) {
 	}
 	// Cancel confirmation, then save editA — must write ONLY to remoteA.
 	w.click(hitSFTPWindowCloseCancel)
-	state.sendExternalEdit(editA, []byte("server=A-updated\n"))
+	save(editA, []byte("server=A-updated\n"))
 	waitSFTPWorkspace(t, state, func() bool {
 		remoteA.mu.Lock()
-		ok := bytes.Equal(remoteA.files["/etc/app.conf"], []byte("server=A-updated\n"))
+		ok := !editA.saving && bytes.Equal(remoteA.files["/etc/app.conf"], []byte("server=A-updated\n"))
 		remoteA.mu.Unlock()
 		return ok
 	})
@@ -505,6 +809,14 @@ func TestSFTPWorkspaceSettingsHideRemovedOpenModeAndWindowOrder(t *testing.T) {
 	if state.sftpHostFilterMatch(host1, "", sftpPickerGroupConn) {
 		t.Fatal("unconnected host matched Connected group filter")
 	}
+	if display, detail := state.sftpPickerHostAddress(host1); display != "SSH root@123.56.130.12:22" || detail != display {
+		t.Fatalf("host picker address = %q / %q, want protocol-prefixed address", display, detail)
+	}
+	state.hostPrivacy.enabled = true
+	if display, detail := state.sftpPickerHostAddress(host1); display != "••••••" || detail != "" {
+		t.Fatalf("private host picker address = %q / %q", display, detail)
+	}
+	state.hostPrivacy.enabled = false
 	_ = strings.TrimSpace("")
 }
 

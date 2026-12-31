@@ -1,6 +1,9 @@
 package term
 
-import "maps"
+import (
+	"maps"
+	"slices"
+)
 
 // Clone returns an independent copy of the terminal's state: the grid of both
 // screens, its lines and their cells and marks, the cursor, the modes, the
@@ -24,7 +27,14 @@ func (t *Terminal) Clone() *Terminal {
 	}
 	if t.hist != nil {
 		clone.hist = cloneLines(t.hist)
+		clone.histBytes = clone.historyBytes()
 	}
+	if t.altHistory.hist != nil {
+		clone.altHistory.hist = cloneLines(t.altHistory.hist)
+		clone.altHistory.histBytes = clone.altHistory.historyBytes()
+		clone.altHistory.histSpare = nil
+	}
+	clone.decoded = nil
 	clone.histSpare = nil
 	clone.promptSaved = cloneLines(t.promptSaved)
 	clone.tabs = append([]bool(nil), t.tabs...)
@@ -37,6 +47,8 @@ func (t *Terminal) Clone() *Terminal {
 	// The owner's hooks belong to the terminal they were installed on; a copy
 	// that fired them would report one input twice.
 	clone.replyFn = nil
+	clone.programStatus = t.programStatus.clone()
+	clone.programStatusFn = nil
 	clone.clipboardFn = nil
 	clone.notifyFn = nil
 	clone.bellFn = nil
@@ -47,6 +59,7 @@ func (t *Terminal) Clone() *Terminal {
 	clone.promptStartFn = nil
 	clone.inputEnvironmentFn = nil
 	clone.homeDirectoryFn = nil
+	clone.pathLink = nil
 	clone.commandStartFn = nil
 	clone.commandFinishedFn = nil
 	clone.syncFn = nil
@@ -58,12 +71,15 @@ func (t *Terminal) Clone() *Terminal {
 	clone.itermFile = nil
 	clone.kitty = nil
 	clone.imageOps = nil
+	clone.imageCancel = nil
 	clone.imageBytes = 0
 	clone.imageWake = nil
 	clone.parser.osc = append([]byte(nil), t.parser.osc...)
 	clone.parser.dcs = append([]byte(nil), t.parser.dcs...)
 	clone.parser.apc = append([]byte(nil), t.parser.apc...)
 	clone.parser.scratch = nil
+	clone.promptRedraw, clone.promptRedrawTail, clone.promptRedrawTracking = false, false, false
+	clone.promptRedrawWrite, clone.promptRedrawPrinted, clone.promptRedrawReady, clone.promptRedrawCommand, clone.promptRedrawn = false, false, false, false, false
 	return &clone
 }
 
@@ -79,6 +95,12 @@ func cloneLines(lines []*line) []*line {
 			continue
 		}
 		c := *l
+		if l.kitty != nil {
+			c.kitty = copyKittyCells(l.kitty, len(*l.kitty))
+		}
+		if p := l.packed; p != nil {
+			c.packed = &packedLine{chars: slices.Clone(p.chars), runs: slices.Clone(p.runs)}
+		}
 		c.cells = append([]Cell(nil), l.cells...)
 		c.marks = append([]Mark(nil), l.marks...)
 		if l.hyperlinks != nil {

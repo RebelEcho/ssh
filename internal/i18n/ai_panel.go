@@ -25,10 +25,22 @@ type AIPanelMessages struct {
 	NewConversation       string
 	HistoryTitle          string
 	HistoryEmpty          string
+	HistorySearch         string
+	FindConversation      string
 	HistoryOpen           string
 	HistoryDelete         string
 	HistoryRename         string
 	HistoryScrollbarLabel string
+
+	HistoryExport           string
+	HistoryExportAll        string
+	HistoryExportAllTitle   string
+	HistoryExportMarkdown   string
+	HistoryExportJSON       string
+	HistoryExportOutput     string
+	HistoryExportOutputHint string
+	HistoryExportMissing    string
+	HistoryExportSaved      string
 
 	// The rename dialog of a saved conversation.
 	RenameTitle       string
@@ -58,8 +70,10 @@ type AIPanelMessages struct {
 	RunUsageIncomplete      string
 	RunUsageConversationFmt string
 
-	ModeAsk   string
-	ModeAgent string
+	ModeAsk     string
+	ModeAskOnly string
+	ModeAskDesc string
+	ModeAgent   string
 	// What the mode switch in the message box does when clicked, for each state.
 	ModeHintAsk   string
 	ModeHintAgent string
@@ -67,10 +81,18 @@ type AIPanelMessages struct {
 	SetupModel   string
 	SetupSummary string
 
-	ModelChooseFmt string // the model chip: the model and what pressing it does
-	ModelSettings  string // the chip menu's shortcut to the settings' model page
-	ResizePanel    string // the name of the edge that changes the panel's width
-	ResizeComposer string // and of the one that changes the message box's height
+	ModelChooseFmt    string // the model chip: the model and what pressing it does
+	ModelSettings     string // the chip menu's shortcut to the settings' model page
+	ModelSearchPH     string
+	ModelReasoningTag string
+	ModelStandardTag  string
+	ModelPickerBack   string
+	// A provider's header in the model list folds and opens its models; the
+	// hints take the provider's name.
+	ModelPickerCollapseFmt string
+	ModelPickerExpandFmt   string
+	ResizePanel            string // the name of the edge that changes the panel's width
+	ResizeComposer         string // and of the one that changes the message box's height
 
 	InputLabel          string
 	InputPlaceholder    string
@@ -80,8 +102,13 @@ type AIPanelMessages struct {
 
 	// Files and pictures attached to a message. The Fmt strings take the file's
 	// name first.
+	ComposerAdd              string
+	ComposerMention          string
+	ComposerMentionDesc      string
 	Attach                   string // the paperclip: its name and tooltip
+	AttachDesc               string
 	Upload                   string
+	UploadDesc               string
 	UploadPickerTitle        string
 	UploadNeedsAgent         string
 	AttachPickerTitle        string
@@ -133,20 +160,40 @@ type AIPanelMessages struct {
 	HideOutput  string
 	CopyCode    string
 	CopyAnswer  string
+	EditMessage string // opens a sent question for editing and resending
+	EditNotice  string // what sending an edited question does to the reply and later messages
+	CopyCommand string // copies a tool card's command
+	CopyOutput  string // copies a tool card's output
 	AnswerText  string // the selectable body of an assistant answer
 
-	ToolListSessions     string
-	ToolTerminalRead     string
-	ToolTerminalExec     string
-	ToolTerminalExecMany string
-	ToolSFTPList         string
-	ToolSFTPRead         string
-	ToolSFTPWrite        string
-	ToolSFTPRemove       string
-	ToolDesktopShot      string
-	ToolDesktopAct       string
-	ToolNotesQuery       string
-	ToolNotesEdit        string
+	ToolListSessions       string
+	ToolTerminalRead       string
+	ToolTerminalExec       string
+	ToolTerminalExecMany   string
+	ToolSFTPList           string
+	ToolSFTPRead           string
+	ToolSFTPWrite          string
+	ToolSFTPRemove         string
+	ToolDesktopShot        string
+	ToolDesktopAct         string
+	ToolHostsQuery         string
+	ToolHostsEdit          string
+	ToolNotesQuery         string
+	ToolNotesEdit          string
+	ToolSettingsSearch     string
+	ToolSettingsSet        string
+	SettingsChangeFmt      string
+	SettingsOn             string
+	SettingsOff            string
+	SettingsPrivacy        string
+	SettingsAccess         string
+	SettingsHosts          string
+	SettingsLoss           string
+	SettingsSync           string
+	ToolWebSearch          string
+	ToolWebFetch           string
+	WebApprovalReason      string
+	WebApprovalRequestNote string
 
 	StatusRunning string
 	StatusWaiting string
@@ -169,6 +216,7 @@ type AIPanelMessages struct {
 
 	ReasoningEffort     string
 	ReasoningEffortHint string
+	ReasoningReset      string
 	ReasoningNone       string
 	ReasoningMinimal    string
 	ReasoningLow        string
@@ -200,8 +248,12 @@ type AIPanelMessages struct {
 	// limit, so a half answer is not read as a finished one.
 	AnswerTruncated string
 
+	MenuAddSelection  string
 	MenuAskSelection  string
+	MenuAskMessage    string
 	MenuExplainOutput string
+	MenuCopyMessage   string
+	MenuAskFiles      string
 	PromptSelectionFn string // introduces a quoted selection
 	PromptExplain     string
 }

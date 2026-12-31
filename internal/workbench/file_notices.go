@@ -18,6 +18,7 @@ const maxFileNoticeDetailRunes = 240
 type fileNotice struct {
 	id            gfx.ID
 	title, detail string
+	label         *string // Catalog-backed notices follow a language change while visible.
 	kind          components.ToastType
 	// action is the button beside the text, when the notice offers one.
 	action      gfx.ID
@@ -25,29 +26,66 @@ type fileNotice struct {
 	onAction    func()
 }
 type fileNotices struct {
+	// A queue painted alongside the main window's notices needs its own hit
+	// identities for clicks, hover and focus. A zero mount uses the window's IDs.
+	mount gfx.Scope
 	queue components.ToastQueue
 	items []fileNotice
 	next  int
+}
+
+func (notices *fileNotices) nextID() gfx.ID {
+	notices.next++
+	return tree.MountID(notices.mount, hitFileNotices.At(notices.next))
 }
 
 func (notices *fileNotices) show(title, detail string, kind components.ToastType) {
 	if utf8.RuneCountInString(detail) > maxFileNoticeDetailRunes {
 		detail = string([]rune(detail)[:maxFileNoticeDetailRunes]) + "…"
 	}
+	notices.enqueue(title, detail, nil, kind)
+}
+
+func (notices *fileNotices) showLabel(title string, label *string, kind components.ToastType) {
+	notices.enqueue(title, "", label, kind)
+}
+
+func (notices *fileNotices) enqueue(title, detail string, label *string, kind components.ToastType) {
 	now := time.Now()
 	for _, item := range notices.items {
-		if item.title == title && item.detail == detail {
+		if item.title == title && item.detail == detail && item.label == label {
 			notices.queue.Remove(item.id)
 			notices.queue.Add(item.id, now, false)
 			return
 		}
 	}
-	notices.next++
-	id := hitFileNotices.At(notices.next)
+	id := notices.nextID()
 	if evicted, ok := notices.queue.Add(id, now, false); ok {
 		notices.removeItem(evicted)
-		notices.items = append(notices.items, fileNotice{id: id, title: title, detail: detail, kind: kind})
+		notices.items = append(notices.items, fileNotice{id: id, title: title, detail: detail, label: label, kind: kind})
 	}
+}
+
+// update replaces a live notice with the latest progress for the same title.
+// Reusing its queue ID keeps one auto-expiring toast instead of stacking one
+// toast per streamed output line.
+func (notices *fileNotices) update(title, detail string, kind components.ToastType) {
+	if utf8.RuneCountInString(detail) > maxFileNoticeDetailRunes {
+		detail = string([]rune(detail)[:maxFileNoticeDetailRunes]) + "…"
+	}
+	for index := len(notices.items) - 1; index >= 0; index-- {
+		if notices.items[index].title != title {
+			continue
+		}
+		item := &notices.items[index]
+		item.detail, item.kind, item.label = detail, kind, nil
+		notices.queue.Remove(item.id)
+		if evicted, ok := notices.queue.Add(item.id, time.Now(), false); ok {
+			notices.removeItem(evicted)
+		}
+		return
+	}
+	notices.show(title, detail, kind)
 }
 
 // showAction queues a notice with an action button. It is how news that needs
@@ -62,10 +100,9 @@ func (notices *fileNotices) showAction(notice fileNotice) {
 			}
 		}
 	}
-	notices.next++
-	notice.id = hitFileNotices.At(notices.next)
+	notice.id = notices.nextID()
 	if notice.onAction != nil {
-		notice.action = hitFileNoticeAction.At(notices.next)
+		notice.action = tree.MountID(notices.mount, hitFileNoticeAction.At(notices.next))
 	}
 	if evicted, ok := notices.queue.Add(notice.id, time.Now(), false); ok {
 		notices.removeItem(evicted)
@@ -82,6 +119,20 @@ func (notices *fileNotices) dismissAction(action gfx.ID) {
 			return
 		}
 	}
+}
+
+// dismissTitle removes every notice carrying title, such as the progress notice
+// of a download that has finished or been cancelled.
+func (notices *fileNotices) dismissTitle(title string) {
+	kept := notices.items[:0]
+	for _, item := range notices.items {
+		if item.title == title {
+			notices.queue.Remove(item.id)
+			continue
+		}
+		kept = append(kept, item)
+	}
+	notices.items = kept
 }
 
 func (notices *fileNotices) showPathReason(title, format, location, reason string, kind components.ToastType) {
@@ -130,7 +181,11 @@ func (notices *fileNotices) removeItem(id gfx.ID) {
 	}
 }
 func (notices *fileNotices) click(id gfx.ID) bool {
-	if id.Scope() == hitFileNoticeAction {
+	local, ok := tree.Local(notices.mount, id)
+	if !ok {
+		return false
+	}
+	if local.Scope() == hitFileNoticeAction {
 		for _, item := range notices.items {
 			if item.action == id {
 				notices.dismissAction(id)
@@ -140,7 +195,7 @@ func (notices *fileNotices) click(id gfx.ID) bool {
 		}
 		return true
 	}
-	if id.Scope() != hitFileNotices {
+	if local.Scope() != hitFileNotices {
 		return false
 	}
 	notices.queue.Remove(id)
@@ -162,7 +217,11 @@ func (notices *fileNotices) paintAt(canvas *gfx.Canvas, theme gfx.Theme, bounds 
 	}
 	offset := float32(0)
 	for _, item := range notices.items {
-		snapshot := components.ToastSnapshot{Title: item.title, Description: item.detail, Type: item.kind, OffsetY: offset}
+		detail := item.detail
+		if item.label != nil {
+			detail = *item.label
+		}
+		snapshot := components.ToastSnapshot{Title: item.title, Description: detail, Type: item.kind, OffsetY: offset}
 		layout := components.PaintToast(canvas, theme, bounds, snapshot, components.ToastOptions{Layer: tooltipLayer + 1, DismissID: item.id, ActionID: item.action, ActionLabel: item.actionLabel, Position: position})
 		offset += layout.Bounds.Height + 8
 		hovered, focused := canvas.Hovered(), canvas.Focused()

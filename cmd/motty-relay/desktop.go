@@ -46,7 +46,7 @@ func (service *desktopService) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	upgrader := service.Upgrader
 	if upgrader == nil {
-		upgrader = &websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		upgrader = &websocket.Upgrader{}
 	}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -63,14 +63,16 @@ func (service *desktopService) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	serveDesktop(conn, open)
 }
 
-func openRelayDesktop(ctx context.Context, request desktopremote.Request, ask desktopremote.AskFuncs, notify func(), tunnels *websession.Service) (desktop.Session, error) {
+func relayDesktopOptions(request desktopremote.Request, ask desktopremote.AskFuncs, notify func()) desktop.Options {
 	options := desktop.Options{
 		AskPassword: ask.AskPassword, AskCredentials: ask.AskCredentials,
 		Notify: notify, Encrypted: request.Encrypted, Clipboard: request.Clipboard,
-		ColorDepth: request.ColorDepth, Encoding: request.Encoding,
+		ShowLocalPointer: request.ShowLocalPointer,
+		ColorDepth:       request.ColorDepth, Encoding: request.Encoding,
 		Username: request.Username, Domain: request.Domain,
 		Width: request.Width, Height: request.Height, Scale: request.Scale,
-		Console: request.Console, StandardSecurity: request.StandardSecurity,
+		Console: request.Console, AlternateShell: request.AlternateShell,
+		StandardSecurity:      request.StandardSecurity,
 		AllowStandardSecurity: request.AllowStandardSecurity, TLSOnly: request.TLSOnly,
 		LegacyTLS: request.LegacyTLS, RawNTLM: request.RawNTLM, NoH264: request.NoH264,
 		TLS: request.SpiceTLS, LockKeys: request.LockKeys,
@@ -89,6 +91,11 @@ func openRelayDesktop(ctx context.Context, request desktopremote.Request, ask de
 	if ask.VerifyServerKey != nil {
 		options.VerifyServerKey = ask.VerifyServerKey
 	}
+	return options
+}
+
+func openRelayDesktop(ctx context.Context, request desktopremote.Request, ask desktopremote.AskFuncs, notify func(), tunnels *websession.Service) (desktop.Session, error) {
+	options := relayDesktopOptions(request, ask, notify)
 	timeout := request.Timeout
 	if timeout <= 0 {
 		timeout = 20 * time.Second
@@ -319,7 +326,8 @@ func (state *desktopConnState) startOpen(request desktopremote.Request) {
 		state.session = session
 		state.mu.Unlock()
 		info := session.Info()
-		state.send(desktopremote.Message{Op: desktopremote.OpReady, Info: &info})
+		_, canRefresh := session.(desktop.FrameRefresher)
+		state.send(desktopremote.Message{Op: desktopremote.OpReady, Info: &info, CanRefreshFrame: canRefresh})
 		go state.present(openCtx, session, request)
 	}()
 }
@@ -393,6 +401,10 @@ func (state *desktopConnState) handleInput(session desktop.Session, message desk
 		err = session.SetClipboard(message.Text)
 	case desktopremote.OpActive:
 		session.SetActive(message.Active)
+	case desktopremote.OpRefreshFrame:
+		if refresher, ok := session.(desktop.FrameRefresher); ok {
+			err = refresher.RefreshFrame()
+		}
 	case desktopremote.OpQuality:
 		if adjuster, ok := session.(desktop.QualityAdjuster); ok {
 			err = adjuster.SetQuality(message.ColorDepth, message.Encoding)
@@ -402,9 +414,7 @@ func (state *desktopConnState) handleInput(session desktop.Session, message desk
 			err = synchronizer.SyncLockKeys(message.LockKeys)
 		}
 	case desktopremote.OpShared:
-		if sharer, ok := session.(desktop.ClipboardSharer); ok {
-			sharer.SetClipboardSharing(message.Shared)
-		}
+		desktop.SetClipboardSharing(session, message.Shared, message.KeepLocal)
 	}
 	if err != nil {
 		state.send(desktopremote.Message{Op: "error", Error: err.Error()})

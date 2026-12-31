@@ -181,26 +181,28 @@ func WSLWindowsPath(linuxPath, distro string) (string, bool) {
 	return `\\wsl.localhost\` + distro + `\` + rest, true
 }
 
-// wslStartDirectory is what to tell the start script to change into for dir,
-// a folder the files panel or a Windows path reported: a path inside distro
-// is given as the distribution knows it, a path on a Windows drive as Windows
-// writes it, and anything else, which distro cannot reach, as nothing.
-func wslStartDirectory(dir, distro string) string {
+// WSLDirectoryArgument names a directory for the selected distribution.
+// Its own network paths become Linux paths. Drive paths stay in Windows form
+// so the distribution can resolve them using its actual mount layout.
+func WSLDirectoryArgument(dir, distro string) string {
 	if dir == "" || len(dir) > 2048 || strings.IndexFunc(dir, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
 		return ""
 	}
 	if linux, ok := wslUNCPath(dir, distro); ok {
-		return linux
+		return path.Clean(linux)
 	}
 	if len(dir) >= 3 && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/') {
-		return dir
+		drive := dir[0] | 0x20
+		if drive >= 'a' && drive <= 'z' {
+			return dir
+		}
 	}
 	return ""
 }
 
 // wslEnvironmentVariables are the variables WSL is told to carry into the
 // distribution, besides the ones the user already shares.
-var wslEnvironmentVariables = []string{"TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", WSLDirectoryVariable}
+var wslEnvironmentVariables = []string{"TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "FORCE_HYPERLINK", WSLDirectoryVariable}
 
 // wslShared is WSLENV with the variables a Motty shell needs added, keeping
 // whatever the user already shares and its translation flags.
@@ -243,7 +245,7 @@ func wslLaunch(exe string, config Config, distro, inheritedWSLENV string) (progr
 	if config.WSLUser != "" {
 		args = append(args, "--user", config.WSLUser)
 	}
-	cd := wslStartDirectory(config.Dir, distro)
+	cd := WSLDirectoryArgument(config.Dir, distro)
 	if cd == "" {
 		cd = config.WSLDirectory
 	}

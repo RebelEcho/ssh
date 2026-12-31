@@ -11,6 +11,7 @@ import (
 
 var (
 	hitSettingsTabNumbers          = tree.ID(settingsHits, "tab-numbers")
+	hitSettingsTabIPSuffix         = tree.ID(settingsHits, "tab-ip-suffix")
 	hitSettingsNumberDuplicateTabs = tree.ID(settingsHits, "number-duplicate-tabs")
 	hitSettingsTabNumbersPrimary   = tree.ID(settingsHits, "tab-numbers-primary")
 	hitSettingsTabNumbersAlt       = tree.ID(settingsHits, "tab-numbers-alt")
@@ -197,5 +198,5 @@ func (state *State) tabNumberDigitTaken(chord keymap.Chord) bool {
 	if state.snippetFor(chord, -1) >= 0 {
 		return true
 	}
-	return state.globalToggleShortcut.Valid() && chord == state.globalToggleShortcut
+	return state.globalToggleChoice.Valid() && chord == state.globalToggleChoice
 }

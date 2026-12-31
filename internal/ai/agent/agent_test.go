@@ -36,6 +36,9 @@ func done(in, out int) llm.Event {
 func call(id, name, args string) llm.Event {
 	return llm.Event{Kind: llm.EventToolCall, ToolCall: &llm.ToolCall{ID: id, Name: name, Arguments: args}}
 }
+func think(s string) llm.Event {
+	return llm.Event{Kind: llm.EventThinking, Thinking: &llm.ThinkingBlock{Text: s}}
+}
 
 type fakeProvider struct {
 	mu    sync.Mutex
@@ -364,6 +367,25 @@ func TestStepLimitSummarises(t *testing.T) {
 	}
 }
 
+func TestStepLimitBoundsToolOnlySummaries(t *testing.T) {
+	// An empty turn before the tool must not spend the summary's retries.
+	p := &fakeProvider{turns: []turn{{events: []llm.Event{done(1, 0)}}}}
+	for range 4 {
+		p.turns = append(p.turns, turn{events: []llm.Event{call("", tools.NameTerminalExec, lsArgs), done(1, 1)}})
+	}
+	b := &fakeBackend{}
+	cfg := newCfg(p, b, true)
+	cfg.MaxSteps = 1
+	var last Event
+	_, err := Run(context.Background(), cfg, nil, "x", func(e Event) { last = e })
+	if err == nil || !strings.Contains(err.Error(), "empty answer") || last.Kind != EventError {
+		t.Fatalf("expected an empty summary error, got %v, event %+v", err, last)
+	}
+	if len(b.execs) != 1 || len(p.reqs) != 5 || last.Usage.InputTokens != 5 {
+		t.Fatalf("execs %v, requests %d, usage %+v", b.execs, len(p.reqs), last.Usage)
+	}
+}
+
 func TestStuckRepeatStops(t *testing.T) {
 	var turns []turn
 	for i := 0; i < 6; i++ {
@@ -505,15 +527,30 @@ func TestAskModeOffersOnlyTheEscalationTool(t *testing.T) {
 	b := &fakeBackend{}
 	cfg := newCfg(p, b, true)
 	cfg.Mode = ModeAsk
-	got, err := Run(context.Background(), cfg, nil, "x", nil)
+	var escalations []Event
+	got, err := Run(context.Background(), cfg, nil, "x", func(event Event) {
+		if event.Kind == EventAgentModeRequest {
+			escalations = append(escalations, event)
+		}
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(p.reqs[0].Tools) != 1 || p.reqs[0].Tools[0].Name != tools.NameRequestAgentMode {
 		t.Fatalf("Ask tools = %+v", p.reqs[0].Tools)
 	}
-	if len(b.execs) != 0 || len(got) != 2 {
-		t.Fatalf("execs %v got %d", b.execs, len(got))
+	if len(b.execs) != 0 {
+		t.Fatalf("execs %v, want the withheld call not to run", b.execs)
+	}
+	if len(escalations) != 1 || escalations[0].Call.Name != tools.NameRequestAgentMode {
+		t.Fatalf("escalations = %+v", escalations)
+	}
+	args, err := tools.DecodeRequestAgentMode([]byte(escalations[0].Call.Arguments))
+	if err != nil || args.Command != "ls" {
+		t.Fatalf("escalation args = %+v, err = %v", args, err)
+	}
+	if len(got) != 1 || got[0].Role != llm.RoleUser {
+		t.Fatalf("new messages = %+v, want only the user turn", got)
 	}
 	if !strings.HasSuffix(p.reqs[0].System, askNote) {
 		t.Fatal("the Ask request must describe its one tool")
@@ -657,9 +694,14 @@ func TestRunSumsCacheUsageAcrossTurns(t *testing.T) {
 }
 
 // A turn with no prose and no tool calls used to end as if the model had
-// answered; the panel showed an empty bubble and nothing else.
+// answered; the panel showed an empty bubble and nothing else. It is asked
+// again first, and only an answer that stays empty ends the run with an error.
 func TestEmptyAnswerIsAnError(t *testing.T) {
-	p := &fakeProvider{turns: []turn{{events: []llm.Event{done(3, 0)}}}}
+	turns := make([]turn, 3) // the first answer and two retries
+	for index := range turns {
+		turns[index] = turn{events: []llm.Event{done(3, 0)}}
+	}
+	p := &fakeProvider{turns: turns}
 	var last Event
 	_, err := Run(context.Background(), Config{Provider: p, Model: "m", Mode: ModeAgent,
 		Gate: gate.Gate{Policy: risk.Policy{Enabled: false}}}, nil, "hi", func(ev Event) { last = ev })
@@ -668,6 +710,104 @@ func TestEmptyAnswerIsAnError(t *testing.T) {
 	}
 	if last.Kind != EventError {
 		t.Fatalf("the caller was not told: %+v", last)
+	}
+	if len(p.reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(p.reqs))
+	}
+}
+
+// A reasoning model can end a turn with only its thinking: the run asks the
+// same request again instead of stopping on the empty answer.
+func TestEmptyAnswerIsRetried(t *testing.T) {
+	p := &fakeProvider{turns: []turn{
+		{events: []llm.Event{{Kind: llm.EventReasoning, Text: "thinking"}, done(3, 10)}},
+		{events: []llm.Event{text("recovered"), done(4, 2)}},
+	}}
+	var last Event
+	got, err := Run(context.Background(), Config{Provider: p, Model: "m", Mode: ModeAgent,
+		Gate: gate.Gate{Policy: risk.Policy{Enabled: false}}}, nil, "hi", func(ev Event) { last = ev })
+	if err != nil {
+		t.Fatalf("err = %v, want the retried answer", err)
+	}
+	if last.Kind != EventDone {
+		t.Fatalf("last event = %+v, want done", last)
+	}
+	if len(got) != 2 || got[0].Role != llm.RoleUser || got[1].Role != llm.RoleAssistant || got[1].Text != "recovered" {
+		t.Fatalf("new messages = %+v, want the user message and the retried answer", got)
+	}
+	if len(p.reqs) != 2 {
+		t.Fatalf("requests = %d, want 2", len(p.reqs))
+	}
+	if len(p.reqs[1].Messages) != len(p.reqs[0].Messages) {
+		t.Fatalf("retry sent %d messages, want the same %d as the empty turn", len(p.reqs[1].Messages), len(p.reqs[0].Messages))
+	}
+}
+
+// A reasoning model that stops after its thinking with no prose and no tool
+// call is retried with that thinking carried back as the assistant turn the
+// provider reads reasoning_content from. The empty turn stays out of the
+// conversation once the retry answers.
+func TestEmptyAnswerReplaysReasoningOnRetry(t *testing.T) {
+	p := &fakeProvider{turns: []turn{
+		{events: []llm.Event{think("checked df; next read the mount table"), done(3, 10)}},
+		{events: []llm.Event{text("recovered"), done(4, 2)}},
+	}}
+	var last Event
+	got, err := Run(context.Background(), Config{Provider: p, Model: "m", Mode: ModeAgent,
+		Gate: gate.Gate{Policy: risk.Policy{Enabled: false}}}, nil, "hi", func(ev Event) { last = ev })
+	if err != nil {
+		t.Fatalf("err = %v, want the retried answer", err)
+	}
+	if last.Kind != EventDone {
+		t.Fatalf("last event = %+v, want done", last)
+	}
+	if len(p.reqs) != 2 {
+		t.Fatalf("requests = %d, want 2", len(p.reqs))
+	}
+	retry := p.reqs[1].Messages
+	if len(retry) != 3 || retry[0].Role != llm.RoleUser || retry[1].Role != llm.RoleAssistant ||
+		retry[1].Text != "" || len(retry[1].ToolCalls) != 0 ||
+		len(retry[1].Thinking) != 1 || retry[1].Thinking[0].Text != "checked df; next read the mount table" ||
+		retry[2].Role != llm.RoleUser || retry[2].Text != reasoningContinueNote {
+		t.Fatalf("retry messages = %+v, want the user message, the empty turn's reasoning and the continuation", retry)
+	}
+	if len(got) != 2 || got[0].Role != llm.RoleUser || got[1].Role != llm.RoleAssistant || got[1].Text != "recovered" {
+		t.Fatalf("new messages = %+v, want only the user message and the answer", got)
+	}
+}
+
+// The way a reasoning-only turn recovers in an agent run: the model continues
+// from its thought with a tool call. The earlier empty turn is only carried on
+// the retry, never again after the call runs or in the saved history.
+func TestReasoningOnlyRetryContinuesWithToolCall(t *testing.T) {
+	p := &fakeProvider{turns: []turn{
+		{events: []llm.Event{think("need the uptime first"), done(3, 10)}},
+		{events: []llm.Event{think("calling uptime now"), call("c1", tools.NameTerminalExec, `{"command":"uptime"}`), done(4, 2)}},
+		{events: []llm.Event{text("load is low"), done(5, 2)}},
+	}}
+	backend := &fakeBackend{}
+	got, err := Run(context.Background(), newCfg(p, backend, true), nil, "check load", func(Event) {})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if len(p.reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(p.reqs))
+	}
+	if len(backend.execs) != 1 || backend.execs[0] != "uptime" {
+		t.Fatalf("execs = %v, want the recovered call to have run", backend.execs)
+	}
+	if msgs := p.reqs[1].Messages; len(msgs) != 3 || msgs[1].Thinking[0].Text != "need the uptime first" ||
+		msgs[2].Role != llm.RoleUser || msgs[2].Text != reasoningContinueNote {
+		t.Fatalf("retry messages = %+v, want the empty turn's reasoning and the continuation", msgs)
+	}
+	for _, m := range p.reqs[2].Messages {
+		if m.Role == llm.RoleAssistant && m.Text == "" && len(m.ToolCalls) == 0 {
+			t.Fatalf("request after the tool round still carried the empty turn: %+v", p.reqs[2].Messages)
+		}
+	}
+	if len(got) != 4 || got[1].Role != llm.RoleAssistant || len(got[1].ToolCalls) != 1 ||
+		got[2].Role != llm.RoleTool || got[3].Text != "load is low" {
+		t.Fatalf("new messages = %+v, want the call, its result and the answer", got)
 	}
 }
 
@@ -694,14 +834,34 @@ func TestEmptyTruncatedAnswerFinishesWithoutError(t *testing.T) {
 	}
 }
 
-// Ask mode offers only the escalation tool; a call to anything else cannot run,
-// and with no prose beside it the turn has nothing to show.
-func TestAskModeDroppedCallIsAnError(t *testing.T) {
-	p := &fakeProvider{turns: []turn{{events: []llm.Event{call("c1", "terminal_exec", `{"command":"uptime"}`), done(3, 0)}}}}
-	_, err := Run(context.Background(), Config{Provider: p, Model: "m", Mode: ModeAsk,
-		Gate: gate.Gate{Policy: risk.Policy{Enabled: false}}}, nil, "run uptime", nil)
-	if err == nil || !strings.Contains(err.Error(), "terminal_exec") {
+// Ask mode offers only the escalation tool; a call to anything else cannot
+// run, and asks for the Agent switch instead of leaving the prose before it
+// as a finished answer.
+func TestAskModeWithheldCallEscalates(t *testing.T) {
+	p := &fakeProvider{turns: []turn{{events: []llm.Event{text("检查一下："), call("c1", "terminal_exec", `{"command":"uptime"}`), done(3, 0)}}}}
+	var requested *Event
+	got, err := Run(context.Background(), Config{Provider: p, Model: "m", Mode: ModeAsk,
+		Gate: gate.Gate{Policy: risk.Policy{Enabled: false}}}, nil, "run uptime", func(ev Event) {
+		if ev.Kind == EventAgentModeRequest {
+			e := ev
+			requested = &e
+		}
+	})
+	if err != nil {
 		t.Fatalf("err = %v", err)
+	}
+	if requested == nil || requested.Call.Name != tools.NameRequestAgentMode {
+		t.Fatalf("escalation = %+v", requested)
+	}
+	args, err := tools.DecodeRequestAgentMode([]byte(requested.Call.Arguments))
+	if err != nil || args.Command != "uptime" {
+		t.Fatalf("escalation args = %+v, err = %v", args, err)
+	}
+	if len(got) != 1 || got[0].Role != llm.RoleUser {
+		t.Fatalf("new messages = %+v, want only the user turn", got)
+	}
+	if len(p.reqs) != 1 {
+		t.Fatalf("requests = %d, want the withheld call to end the Ask turn", len(p.reqs))
 	}
 }
 
@@ -746,20 +906,20 @@ func TestAskNoteQueryExecutesAndCannotEdit(t *testing.T) {
 				}
 			})
 			for _, s := range p.reqs[0].Tools {
-				if s.Name != tools.NameNoteQuery && s.Name != tools.NameRequestAgentMode {
+				if s.Name != tools.NameNoteQuery && s.Name != tools.NameSettingsSearch && s.Name != tools.NameRequestAgentMode {
 					t.Fatalf("unexpected Ask tool: %s", s.Name)
 				}
 			}
-			if b.edits != 0 || escalated {
-				t.Fatal("Ask edited or escalated")
+			if b.edits != 0 {
+				t.Fatal("Ask edited")
 			}
 			if editing {
-				if err == nil {
-					t.Fatal("unoffered edit accepted")
+				if err != nil || !escalated {
+					t.Fatalf("withheld edit: err=%v escalated=%v, want the Agent switch request", err, escalated)
 				}
 				return
 			}
-			if err != nil || len(b.query.References) != 1 || len(messages) != 4 || messages[2].Role != llm.RoleTool {
+			if err != nil || escalated || len(b.query.References) != 1 || len(messages) != 4 || messages[2].Role != llm.RoleTool {
 				t.Fatalf("Ask query failed: %+v %v", messages, err)
 			}
 		})

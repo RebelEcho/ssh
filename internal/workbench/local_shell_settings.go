@@ -131,7 +131,9 @@ func (state *State) adoptWSLDistros() {
 		if !slices.Equal(distros, menu.distros) {
 			menu.distros = distros
 			state.rebuildLocalShellMenu()
-			state.shellsListed()
+			if state.commandPalette.connect {
+				state.refreshOpenHostPalette()
+			}
 		}
 	default:
 	}
@@ -223,7 +225,7 @@ func (state *State) paintLocalShellSetting(page *settingsPage) {
 	}
 	controlWidth := min(localShellControlWidth, max(page.width-60, 0))
 
-	page.lineWith(m.SettingsLocalShell, m.SettingsLocalShellDescription, controlWidth, func() {
+	page.lineWith(m.SettingsLocalShell, "", controlWidth, func() {
 		// The trigger is a combobox, not a button: a button control declares
 		// its own role and ignores HitWith's options, which loses the value and
 		// the expanded state assistive technology reads. The container carries

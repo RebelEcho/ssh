@@ -18,6 +18,25 @@ const (
 	noteSplit   noteMode = "split"
 )
 
+// A linked text file always opens as source. Keep the user's Markdown
+// preference intact when switching back to a library note.
+func (n *notesUI) sourceLanguage() string {
+	if n.noteDraft == nil || n.draft.Link == nil || isMarkdownName(n.draft.Link.Path) {
+		return "markdown"
+	}
+	if lang := documentLanguage(n.draft.Link.Path); lang != "" {
+		return lang
+	}
+	return "text"
+}
+
+func (n *notesUI) displayMode() noteMode {
+	if n.sourceLanguage() != "markdown" {
+		return noteSource
+	}
+	return n.view.mode
+}
+
 type noteViewState struct {
 	splitScroll                                          noteSplitScroll
 	codeActions                                          noteCodeActions
@@ -47,15 +66,20 @@ type noteViewState struct {
 	treeScratch              noteTreeScratch
 	noteTokens, folderTokens map[string]int
 	tokenNotes, tokenFolders map[int]string
-	inlineID, inlineParent   string
-	inlineFolder, inlineNew  bool
-	inline                   text.Editor
-	focus                    gfx.ID
-	menu                     string
-	menuID                   string
-	menuFolder               bool
-	popup                    string
-	picker                   text.Editor
+	// selection holds the notes chosen in the tree by Shift/Primary click or
+	// keys. The tree keys them by noteTreeKey; resetNoteTreeSelection keeps it
+	// in step with a programmatic single-note selection.
+	selection               ui.Selection
+	inlineID, inlineParent  string
+	inlineFolder, inlineNew bool
+	inline                  text.Editor
+	focus                   gfx.ID
+	outline                 noteOutline
+	menu                    string
+	menuID                  string
+	menuFolder              bool
+	popup                   string
+	picker                  text.Editor
 	// windowMode is the mode a note window opens in, remembered here because
 	// every window is created fresh while the choice outlives it.
 	windowMode noteMode
@@ -124,11 +148,11 @@ func (s *State) noteFolder(id string) (savedNoteFolder, bool) {
 	}
 	return savedNoteFolder{}, false
 }
-func (s *State) noteOpenAncestors(parent string) {
+func (s *State) noteOpenAncestors(n *notesUI, parent string) {
 	seen := map[string]bool{}
 	for parent != "" && !seen[parent] {
 		seen[parent] = true
-		s.notes.view.expanded[parent] = true
+		n.view.expanded[parent] = true
 		f, ok := s.noteFolder(parent)
 		if !ok {
 			break
@@ -136,18 +160,23 @@ func (s *State) noteOpenAncestors(parent string) {
 		parent = f.Parent
 	}
 }
-func (s *State) beginNoteInline(id string, folder, newItem bool) {
+
+// beginNoteInline starts renaming a folder or note in the tree of view n, or
+// naming a new one.
+func (s *State) beginNoteInline(n *notesUI, id string, folder, newItem bool) {
 	if !s.flushNoteDraft() {
 		return
 	}
-	v := &s.notes.view
+	v := &n.view
 	v.inline = text.Editor{}
 	v.inlineID = id
 	v.inlineFolder = folder
 	v.inlineNew = newItem
-	v.inlineParent = s.notes.folder
+	v.inlineParent = n.folder
 	v.searchOpen = false
-	s.notes.query = text.Editor{}
+	if n == &s.notes {
+		n.query = text.Editor{}
+	}
 	if !newItem {
 		if folder {
 			f, _ := s.noteFolder(id)
@@ -159,11 +188,14 @@ func (s *State) beginNoteInline(id string, folder, newItem bool) {
 		}
 	}
 	v.inline.SetSelection(text.Range{End: v.inline.RuneCount()})
-	s.noteOpenAncestors(v.inlineParent)
+	s.noteOpenAncestors(n, v.inlineParent)
 	v.focus = hitNoteInline
 }
-func (s *State) commitNoteInline() bool {
-	v := &s.notes.view
+
+// commitNoteInline applies the name of the folder or note being renamed in the
+// tree of view n.
+func (s *State) commitNoteInline(n *notesUI) bool {
+	v := &n.view
 	if v.inlineID == "" && !v.inlineNew {
 		return true
 	}
@@ -172,16 +204,16 @@ func (s *State) commitNoteInline() bool {
 	}
 	name := strings.TrimSpace(v.inline.String())
 	if name == "" {
-		s.notes.error = s.noteText("Name cannot be empty.", "名称不能为空。")
+		n.error = s.noteText("Name cannot be empty.", "名称不能为空。", "Введите название.")
 		return false
 	}
 	if v.inlineFolder {
 		if v.inlineNew {
 			f := savedNoteFolder{ID: noteID(), Name: name, Parent: v.inlineParent, Order: len(s.notes.folders)}
 			s.notes.folders = append(s.notes.folders, f)
-			s.notes.folder = f.ID
+			n.folder = f.ID
 			v.treeFolderSelection = true
-			s.noteOpenAncestors(f.ID)
+			s.noteOpenAncestors(n, f.ID)
 		} else {
 			for i := range s.notes.folders {
 				if s.notes.folders[i].ID == v.inlineID {
@@ -190,26 +222,27 @@ func (s *State) commitNoteInline() bool {
 			}
 		}
 	} else if i := s.noteIndex(v.inlineID); i >= 0 {
-		if !s.selectNote(v.inlineID) {
+		if n == &s.notes {
+			if !s.selectNote(v.inlineID) {
+				return false
+			}
+		} else if !s.selectNoteSidebarContent(n, v.inlineID) {
 			return false
 		}
-		s.notes.title.SetSelection(text.Range{End: s.notes.title.RuneCount()})
-		s.notes.title.Insert(name)
-		s.flushNoteDraft()
+		buffer := s.noteBuffer(v.inlineID)
+		buffer.title.SetSelection(text.Range{End: buffer.title.RuneCount()})
+		buffer.title.Insert(name)
+		s.flushNoteBuffer(v.inlineID, buffer)
 	}
 	v.inlineID = ""
 	v.inlineNew = false
-	s.notes.error = ""
-	s.notes.saveDetail = ""
+	n.error = ""
 	s.noteTokens()
 	s.save()
 	return true
 }
 
 func (s *State) noteViewClick(id gfx.ID) bool {
-	if s.clickNoteFindActions(id) {
-		return true
-	}
 	n, v := s.noteContent(), &s.noteContent().view
 	if id == hitNoteDismiss {
 		v.menu = ""
@@ -227,7 +260,7 @@ func (s *State) noteViewClick(id gfx.ID) bool {
 			if v.menuFolder {
 				n.folder = v.menuID
 
-			} else if !s.selectNote(v.menuID) {
+			} else if !(id == hitNoteDelete && s.noteSelectedCount(n) > 1) && !s.selectNote(v.menuID) {
 				return true
 			}
 		}
@@ -237,6 +270,8 @@ func (s *State) noteViewClick(id gfx.ID) bool {
 		return true
 	}
 	switch id {
+	case hitNoteOutline:
+		n.openNoteOutline()
 	case hitNoteTreeMore:
 		v.menu = "tree"
 		v.overlayFrom = id
@@ -290,7 +325,7 @@ func (s *State) noteViewClick(id gfx.ID) bool {
 		v.picker = text.Editor{}
 		v.focus = hitNotePicker
 	case hitNoteRename:
-		s.beginNoteInline(v.menuID, v.menuFolder, false)
+		s.beginNoteInline(n, v.menuID, v.menuFolder, false)
 	default:
 		if token, ok := id.In(hitNoteGroupSelect); ok {
 			if path, exists := v.tokenTags[token]; exists {
@@ -359,7 +394,7 @@ func (s *State) noteViewClick(id gfx.ID) bool {
 			v.menuID = noteID
 			v.menuFolder = false
 			v.overlayFrom = id
-			s.selectNote(noteID)
+			s.noteMenuTarget(n, noteID, false)
 			return true
 		}
 		if token, ok := id.In(hitNoteFolderMore); ok {
@@ -449,7 +484,7 @@ func (s *State) noteCanExpandAll() bool {
 }
 func (s *State) noteExpandLabel() string {
 	if s.noteCanExpandAll() || len(s.notes.folders) == 0 {
-		return s.noteText("Expand all", "展开全部")
+		return s.noteText("Expand all", "展开全部", "Развернуть всё")
 	}
-	return s.noteText("Collapse all", "收起全部")
+	return s.noteText("Collapse all", "收起全部", "Свернуть всё")
 }

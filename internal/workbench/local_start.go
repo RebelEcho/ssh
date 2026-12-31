@@ -44,7 +44,7 @@ func (state *State) settingsLocalStartLabel(policy localStartPolicy) string {
 // settings.
 func (state *State) paintLocalStartSetting(page *settingsPage) {
 	policy := state.localStart
-	settingsChoiceRow(page, state.messages.SettingsLocalStart, state.messages.SettingsLocalStartDescription, &policy, settingsLocalStartChoices[:], state.settingsLocalStartLabel,
+	settingsChoiceRow(page, state.messages.SettingsLocalStart, "", &policy, settingsLocalStartChoices[:], state.settingsLocalStartLabel,
 		func() { state.setLocalStartPolicy(policy); state.save() }, nil)
 }
 
@@ -98,6 +98,10 @@ func (state *State) startRestoredLocalSessions() {
 	for index := range state.sessions {
 		session := &state.sessions[index]
 		if session.HostID != localHostID || !session.restored || !state.canReconnect(session) {
+			continue
+		}
+		if session.muxName != "" {
+			state.restoreMux(session)
 			continue
 		}
 		session.autoRestore = true

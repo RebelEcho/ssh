@@ -12,3 +12,7 @@ package workbench
 // updatesDisabled reports whether this build hides the updater: its startup
 // check, the About rows, the toolbar indicator and the tray menu item.
 const updatesDisabled = false
+
+// updateSearchHint is the search hint for the update row; a noupdates build
+// carries no feed keyword.
+const updateSearchHint = "GitHub Releases dl.motty.page"

@@ -205,7 +205,7 @@ const (
 	maskButton3Motion        = 1 << 10
 	maskButton4Motion        = 1 << 11
 	maskButton5Motion        = 1 << 12
-	maskButtonMotion         = 0x1f << 8
+	maskButtonMotion         = 1 << 13
 	maskKeymapState          = 1 << 14
 	maskExposure             = 1 << 15
 	maskVisibilityChange     = 1 << 16
@@ -298,6 +298,7 @@ const (
 	atomCardinal = 6
 	atomString   = 31
 	atomWindow   = 33
+	atomWMHints  = 35
 	atomWMName   = 39
 	atomWMClass  = 67
 )

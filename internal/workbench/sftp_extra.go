@@ -17,7 +17,6 @@ import (
 	"github.com/vivaui/viva/ui"
 	"motty/internal/sftpclient"
 	"motty/internal/sshconn"
-	"motty/internal/term"
 	"motty/internal/update"
 	layoutcore "motty/internal/workspace"
 )
@@ -32,6 +31,7 @@ var (
 	hitSFTPSaveLinkAs         = tree.ID(sftpHits, "sftp-save-link-as")
 	hitSFTPBookmarkToggle     = tree.ID(sftpHits, "sftp-bookmark-toggle")
 	hitSFTPBookmarkList       = tree.ID(sftpHits, "sftp-bookmark-list")
+	hitSFTPCopyAddress        = tree.ID(sftpHits, "sftp-copy-address")
 	hitSFTPBookmarkDismiss    = tree.ID(sftpHits, "sftp-bookmark-dismiss")
 	hitSFTPExtract            = tree.ID(sftpHits, "sftp-extract")
 	hitSFTPCompressionCancel  = tree.ID(sftpHits, "compression-cancel")
@@ -47,6 +47,7 @@ var (
 	hitSettingsParallel2            = tree.ID(sftpHits, "settings-parallel2")
 	hitSettingsParallel4            = tree.ID(sftpHits, "settings-parallel4")
 	hitSettingsKeepTimesToggle      = tree.ID(sftpHits, "settings-keep-times")
+	hitSettingsCompressFolders      = tree.ID(sftpHits, "settings-compress-folders")
 	hitSettingsFollowToggle         = tree.ID(sftpHits, "settings-follow")
 	hitSettingsTerminalFollowToggle = tree.ID(sftpHits, "settings-terminal-follow")
 	hitSettingsPathBreadcrumbs      = tree.ID(sftpHits, "settings-path-breadcrumbs")
@@ -73,6 +74,9 @@ var (
 	hitSettingsReceiveQuiet         = tree.ID(sftpHits, "settings-receive-quiet")
 	hitSettingsSZOverwrite          = tree.ID(sftpHits, "settings-sz-overwrite")
 	hitSettingsDropRZ               = tree.ID(sftpHits, "settings-drop-rz")
+	hitSettingsEditorTabLimitMinus  = tree.ID(sftpHits, "settings-editor-tab-limit-minus")
+	hitSettingsEditorTabLimitValue  = tree.ID(sftpHits, "settings-editor-tab-limit-value")
+	hitSettingsEditorTabLimitPlus   = tree.ID(sftpHits, "settings-editor-tab-limit-plus")
 	hitSettingsPreviewMinus         = tree.ID(sftpHits, "settings-preview-minus")
 	hitSettingsPreviewValue         = tree.ID(sftpHits, "settings-preview-value")
 	hitSettingsPreviewPlus          = tree.ID(sftpHits, "settings-preview-plus")
@@ -84,10 +88,10 @@ var (
 )
 
 const (
-	// The preview stepper: a field wide enough for seven digits between its two
+	// The file limit steppers: a field wide enough for seven digits between its two
 	// buttons, in a control as wide as the other choice rows.
-	filePreviewValueWidth   = float32(84)
-	filePreviewStepperWidth = float32(180)
+	fileLimitValueWidth   = float32(84)
+	fileLimitStepperWidth = float32(180)
 
 	maxBookmarksPerHost = 40
 	maxBookmarks        = 500
@@ -118,8 +122,6 @@ func (state *State) clickSFTPExtra(session *Session, view *sftpView, id gfx.ID) 
 		state.locateSFTPTerminal(view)
 	case id == hitSFTPPaneToggle:
 		state.toggleSFTPPane(view)
-	case id == hitSFTPDownloadHere && !view.busy:
-		state.downloadHere(view)
 	case id == hitSFTPNewLink && !view.busy:
 		state.openSFTPLinkDialog(view)
 	case id == hitSFTPSaveLinkAs && !view.busy:
@@ -128,6 +130,8 @@ func (state *State) clickSFTPExtra(session *Session, view *sftpView, id gfx.ID) 
 		// The star keeps the folder a side shows: the editor opens on the
 		// favorite that keeps it already, or on a new one for it.
 		sftpPlaceBrowser{owner: state, session: session, view: view}.editFolderFavorite(id == hitSFTPLocalStar)
+	case id == hitSFTPCopyAddress:
+		state.copySFTPCurrentPath(view)
 	case id == hitSFTPBookmarkList:
 		sftpPlaceBrowser{owner: state, session: session, view: view}.openDirectoryPlaces(false)
 	case id == hitSFTPLocalPlaces:
@@ -147,6 +151,10 @@ func (state *State) clickSFTPExtra(session *Session, view *sftpView, id gfx.ID) 
 // ---- symbolic links ----
 
 func (state *State) openSFTPLinkDialog(view *sftpView) {
+	state.openSFTPLinkDialogNow(view)
+}
+
+func (state *State) openSFTPLinkDialogNow(view *sftpView) {
 	view.dialogEditor, view.dialogEditor2 = text.Editor{}, text.Editor{}
 	view.dialogEntry = sftpclient.Entry{}
 	view.linkSourcePath = ""
@@ -158,6 +166,10 @@ func (state *State) openSFTPLinkDialog(view *sftpView) {
 }
 
 func (state *State) openSFTPSaveLinkAs(view *sftpView) {
+	state.openSFTPSaveLinkAsNow(view)
+}
+
+func (state *State) openSFTPSaveLinkAsNow(view *sftpView) {
 	entry, ok := state.selectedSFTPEntry(view)
 	if !ok || view.local || view.approximate || !entry.IsLink() || view.worker == nil {
 		return
@@ -238,7 +250,7 @@ func (state *State) submitSFTPLink(view *sftpView) bool {
 	state.closeSFTPDialog(view)
 	view.busy = true
 	view.operation = op
-	view.status = fmt.Sprintf(m.LinkCreatingFmt, name, target)
+	view.status = sftpStatus{text: fmt.Sprintf(m.LinkCreatingFmt, name, target)}
 	view.errorText = ""
 	return true
 }
@@ -331,13 +343,23 @@ func extractCurrentCommand(kind archiveKind, archive, directory string) string {
 
 func (state *State) selectedArchive(session *Session, view *sftpView) (sftpclient.Entry, bool) {
 	entry, ok := state.selectedSFTPEntry(view)
-	if !ok || entry.IsDir() || session.host.System == sshconn.SystemWindows {
+	// The unpack runs as a host command, so a container's archive is left alone:
+	// its paths would name host files.
+	if !ok || view.container || entry.IsDir() || session.host.System == sshconn.SystemWindows {
 		return sftpclient.Entry{}, false
 	}
 	return entry, archiveKindOf(entry.Name) != archiveNone
 }
 
 func (state *State) openSFTPExtractDialog(view *sftpView) {
+	// The unpack runs on the host, so a container view has nothing to offer.
+	if view == nil || view.container {
+		return
+	}
+	state.openSFTPExtractDialogNow(view)
+}
+
+func (state *State) openSFTPExtractDialogNow(view *sftpView) {
 	session, ok := state.sftpSession(view)
 	if !ok || view.extracting {
 		return
@@ -404,27 +426,28 @@ func firstLines(s string, n int) string {
 
 // ---- following the terminal's folder ----
 
-func (state *State) toggleSFTPFollow(session *Session) {
+func (state *State) toggleSFTPFollow(session *Session) bool {
 	state.sftpFollowOff = !state.sftpFollowOff
-	state.save()
+	if !state.saveResult() {
+		state.sftpFollowOff = !state.sftpFollowOff
+		return false
+	}
 	if state.sftpFollowOff {
-		return
+		return true
 	}
 	if session == nil {
-		session = state.chrome.sftpPanel.session
+		session, _ = state.sessionByIDPointer(state.chrome.sftpPanel.sessionID)
 	}
 	if session == nil {
 		session, _ = state.sessionByIDPointer(state.activeSessionID)
 	}
 	if session != nil && session.term != nil {
-		if cwd, ok := session.term.screen.WorkingDirectory(); ok {
+		if cwd, ok := session.terminalFileDirectory(); ok {
 			state.terminalDirectory(session.ID, cwd)
-			state.followTerminalDirectory(session)
-		} else if session.term.reportedDirectory != (term.Cwd{}) {
-			state.terminalDirectory(session.ID, session.term.reportedDirectory)
 			state.followTerminalDirectory(session)
 		}
 	}
+	return true
 }
 
 // followSetupCommand is what a shell is given to report its folder at every
@@ -473,10 +496,34 @@ func (state *State) stepFilePreview(delta int) {
 	state.setFilePreviewMB(state.filePreviewMB + delta)
 }
 
-// declareFilePreviewField declares the number between the − and + buttons,
-// showing the stored size unless an edit is open.
-func (state *State) declareFilePreviewField() ui.Box {
-	return state.filePreviewEdit.declare(hitSettingsPreviewValue, state.messages.Tools.FilesPreviewLimit, filePreviewValueWidth, state.filePreviewMB, 7)
+func (state *State) beginEditorTabLimitEdit() {
+	state.editorTabLimitEdit.begin(state.editorTabLimit, 7)
+}
+
+func (state *State) commitEditorTabLimitEdit() {
+	state.stepEditorTabLimit(0)
+}
+
+func (state *State) stepEditorTabLimit(delta int) {
+	value := state.editorTabLimit
+	if typed, ok := state.editorTabLimitEdit.commit(); ok {
+		value = max(1, typed)
+	}
+	value = min(max(1, value+delta), maxEditorTabLimit)
+	if value != state.editorTabLimit {
+		state.editorTabLimit = value
+		state.save()
+	}
+}
+
+func (page *settingsPage) fileLimitRow(label, description string, minus, value, plus gfx.ID, edit *numberStepperEdit, current, minimum int, atMax bool) {
+	page.lineWith(label, description, fileLimitStepperWidth, func() {
+		ui.Row().Gap(6).Shrink(0).Items(ui.Center).Children(func() {
+			page.button(minus, "−", aiButtonOutline, current <= minimum)
+			edit.declare(value, label, fileLimitValueWidth, current, 7)
+			page.button(plus, "+", aiButtonOutline, atMax)
+		})
+	})
 }
 
 func (state *State) settingsPathLabel(input bool) string {
@@ -505,63 +552,69 @@ func (state *State) paintFilesSettings(page *settingsPage) {
 		page.group(sec.SettingsSecSFTPPanel, func() {
 			page.toggleRow(m.FilesPanelAutoOpen, "", state.sftpPanelAutoOpen, hitSettingsPanelAutoOpen)
 			page.demoToggleRow(settingsDemoFollow, m.FilesFollow, m.FilesFollowDescription, !state.sftpFollowOff, hitSettingsFollowToggle)
+			if state.sftpTerminalFollow {
+				page.demoHint = m.FilesTerminalFollowHint
+			}
 			page.demoToggleRow(settingsDemoTerminalFollow, m.FilesTerminalFollow, m.FilesTerminalFollowDescription, state.sftpTerminalFollow, hitSettingsTerminalFollowToggle)
-			page.actionRow(m.FilesFollowSetup, m.FilesFollowSetupDescription, false,
+			page.actionRow(m.FilesFollowSetup, "", false,
 				components.ButtonAction{ID: hitSettingsFollowSetup, Label: m.FilesFollowSetupCopy, Variant: components.ButtonDefault})
 		})
 		page.group(sec.SettingsSecDualPane, func() {
 			page.toggleRow(m.FilesDirectoryTree, "", state.sftpDirectoryTree, hitSettingsDirectoryTree)
-			page.toggleRow(m.FilesPinnedTab, m.FilesPinnedTabDescription, state.sftpPinnedTab, hitSettingsPinnedSFTPTab)
+			page.toggleRow(m.FilesPinnedTab, "", state.sftpPinnedTab, hitSettingsPinnedSFTPTab)
 		})
 		page.group(sec.SettingsSecFileList, func() {
-			settingsPictureRow(page, hitSettingsPicturePath, m.FilesPathStyle, m.FilesPathDescription, &state.sftpPathInput, settingsPathChoices[:], state.settingsPathLabel,
+			settingsPictureRow(page, hitSettingsPicturePath, m.FilesPathStyle, "", &state.sftpPathInput, settingsPathChoices[:], state.settingsPathLabel,
 				settingsPictureCard, state.picturePath, func() { state.save() })
-			page.actionRow(m.FilesColumns, state.sftpFilesColumnsSummary(), false,
+			page.valueActionRow(m.FilesColumns, "", state.sftpFilesColumnsSummary(), false,
 				components.ButtonAction{ID: hitSettingsConfigureColumns, Label: m.FilesColumnsCustomize, Variant: components.ButtonDefault})
 			labels := [...]string{m.FilesSortName, m.FilesSortCreatedDesc, m.FilesSortCreatedAsc, m.FilesSortModifiedDesc, m.FilesSortModifiedAsc, m.FilesSortSizeAsc, m.FilesSortSizeDesc}
-			settingsSelectRow(page, m.FilesDefaultSort, m.FilesDefaultSortDescription, &state.sftpDefaultSort, []int{0, 1, 2, 3, 4, 5, 6}, func(i int) string { return labels[i] }, nil, state.save)
+			settingsSelectRow(page, m.FilesDefaultSort, "", &state.sftpDefaultSort, []int{0, 1, 2, 3, 4, 5, 6}, func(i int) string { return labels[i] }, nil, state.save)
+			page.toggleRow(sec.SettingsFileRenameOnClick, "", state.sftpRenameOnClick, hitSettingsSFTPRenameOnClick)
 			settingsChoiceRow(page, m.FilesLocalDoubleClick, "", &state.sftpLocalDoubleClick, settingsLocalDoubleClickChoices[:], state.localDoubleClickLabel, state.save, nil)
-			mb := state.filePreviewMB
-			page.lineWith(m.FilesPreviewLimit, m.FilesPreviewLimitDescription, filePreviewStepperWidth, func() {
-				ui.Row().Gap(6).Shrink(0).Items(ui.Center).Children(func() {
-					page.button(hitSettingsPreviewMinus, "−", aiButtonOutline, mb <= minFilePreviewMB)
-					state.declareFilePreviewField()
-					page.button(hitSettingsPreviewPlus, "+", aiButtonOutline, false)
-				})
-			})
+			page.fileLimitRow(m.FilesPreviewLimit, m.FilesPreviewLimitDescription, hitSettingsPreviewMinus, hitSettingsPreviewValue, hitSettingsPreviewPlus,
+				&state.filePreviewEdit, state.filePreviewMB, minFilePreviewMB, false)
 		})
 		page.group(sec.SettingsSecEditor, func() {
-			state.paintEditorSetting(page)
-			if state.customEditorSettingVisible() {
-				path := state.customEditorPath
-				description := m.FilesCustomEditorNotSet
-				if !customEditorChoice() {
-					description = m.FilesCustomEditorUnavailable
+			page.fileLimitRow(m.FilesEditorTabLimit, m.FilesEditorTabLimitDescription, hitSettingsEditorTabLimitMinus, hitSettingsEditorTabLimitValue, hitSettingsEditorTabLimitPlus,
+				&state.editorTabLimitEdit, state.editorTabLimit, 1, state.editorTabLimit >= maxEditorTabLimit)
+			if !browserPlatform() {
+				state.paintEditorSetting(page)
+				if state.customEditorSettingVisible() {
+					path := state.customEditorPath
+					description := m.FilesCustomEditorNotSet
+					if !customEditorChoice() {
+						description = m.FilesCustomEditorUnavailable
+					}
+					if path != "" {
+						description = path
+					}
+					var actions []components.ButtonAction
+					if customEditorChoice() {
+						actions = append(actions, components.ButtonAction{
+							ID: hitSettingsCustomEditorChoose, Label: m.FilesCustomEditorChoose, Variant: components.ButtonDefault,
+						})
+					}
+					if path != "" {
+						actions = append(actions, components.ButtonAction{
+							ID: hitSettingsCustomEditorClear, Label: m.FilesCustomEditorClear, Variant: components.ButtonGhost,
+						})
+					}
+					page.actionRow(m.FilesCustomEditor, description, false, actions...)
 				}
-				if path != "" {
-					description = path
-				}
-				var actions []components.ButtonAction
-				if customEditorChoice() {
-					actions = append(actions, components.ButtonAction{
-						ID: hitSettingsCustomEditorChoose, Label: m.FilesCustomEditorChoose, Variant: components.ButtonDefault,
-					})
-				}
-				if path != "" {
-					actions = append(actions, components.ButtonAction{
-						ID: hitSettingsCustomEditorClear, Label: m.FilesCustomEditorClear, Variant: components.ButtonGhost,
-					})
-				}
-				page.actionRow(m.FilesCustomEditor, description, false, actions...)
 			}
+		})
+		page.group(sec.SettingsSecRemoteDesktop, func() {
+			page.toggleRow(sec.SettingsRDPConfirmFiles, sec.SettingsRDPConfirmFilesDescription, state.rdpConfirmFiles, hitSettingsRDPConfirmFiles)
 		})
 		page.group(sec.SettingsSecTransfer, func() {
 			page.toggleRow(m.FilesTransferAutoOpen, "", !state.sftpTransferAutoOpenOff, hitSettingsTransferAutoOpen)
-			page.toggleRow(m.FilesClearCompleted, m.FilesClearCompletedDescription, state.sftpClearCompleted, hitSettingsClearCompleted)
+			page.toggleRow(m.FilesClearCompleted, "", state.sftpClearCompleted, hitSettingsClearCompleted)
 			page.toggleRow(m.FilesTransferCompress, m.FilesTransferCompressDescription, state.sftpTransferArchive, hitSettingsTransferArchive)
 			settingsChoiceRow(page, m.FilesParallel, "", &state.sftpParallel, settingsParallelChoices[:], state.settingsParallelLabel,
 				func() { state.applySFTPSettings(); state.save() }, nil)
-			page.toggleRow(m.FilesKeepTimes, m.FilesKeepTimesDescription, !state.sftpKeepTimesOff, hitSettingsKeepTimesToggle)
+			page.toggleRow(m.FilesKeepTimes, "", !state.sftpKeepTimesOff, hitSettingsKeepTimesToggle)
+			page.toggleRow(m.FilesCompressFolders, m.FilesCompressFoldersDescription, state.sftpCompressFolders, hitSettingsCompressFolders)
 			page.toggleRow(m.FilesDropRZ, m.FilesDropRZDescription, !state.sftpDropRZOff, hitSettingsDropRZ)
 		})
 		page.group(sec.SettingsSecDownload, func() {
@@ -569,8 +622,8 @@ func (state *State) paintFilesSettings(page *settingsPage) {
 			if state.sftpDownloadDirectory != "" {
 				page.toggleRow(m.FilesReceiveQuiet, m.FilesReceiveQuietDescription, state.terminalReceiveQuiet, hitSettingsReceiveQuiet)
 			}
-			page.toggleRow(m.FilesSZOverwrite, m.FilesSZOverwriteDescription, state.szOverwrite, hitSettingsSZOverwrite)
-			page.toggleRow(m.FilesDownloadByHostDate, m.FilesDownloadByHostDateDescription, state.sftpDownloadByHostDate, hitSettingsDownloadByHostDate)
+			page.toggleRow(m.FilesSZOverwrite, "", state.szOverwrite, hitSettingsSZOverwrite)
+			page.toggleRow(m.FilesDownloadByHostDate, "", state.sftpDownloadByHostDate, hitSettingsDownloadByHostDate)
 		})
 	})
 }
@@ -582,6 +635,12 @@ func (state *State) customEditorSettingVisible() bool {
 // clickFilesSettings handles the presses of the Files settings.
 func (state *State) clickFilesSettings(id gfx.ID) bool {
 	switch id {
+	case hitSettingsEditorTabLimitMinus:
+		state.stepEditorTabLimit(-1)
+	case hitSettingsEditorTabLimitPlus:
+		state.stepEditorTabLimit(1)
+	case hitSettingsEditorTabLimitValue:
+		state.beginEditorTabLimitEdit()
 	case hitSettingsPreviewMinus:
 		state.stepFilePreview(-1)
 	case hitSettingsPreviewPlus:
@@ -596,9 +655,6 @@ func (state *State) clickFilesSettings(id gfx.ID) bool {
 		state.save()
 	case hitSettingsClearCompleted:
 		state.sftpClearCompleted = !state.sftpClearCompleted
-		state.save()
-	case hitSettingsTransferArchive:
-		state.sftpTransferArchive = !state.sftpTransferArchive
 		state.save()
 	case hitSettingsPinnedSFTPTab:
 		state.sftpPinnedTab = !state.sftpPinnedTab
@@ -660,6 +716,12 @@ func (state *State) clickFilesSettings(id gfx.ID) bool {
 	case hitSettingsKeepTimesToggle:
 		state.sftpKeepTimesOff = !state.sftpKeepTimesOff
 		state.applySFTPSettings()
+		state.save()
+	case hitSettingsCompressFolders:
+		state.sftpCompressFolders = !state.sftpCompressFolders
+		state.save()
+	case hitSettingsTransferArchive:
+		state.sftpTransferArchive = !state.sftpTransferArchive
 		state.save()
 	case hitSettingsFollowToggle:
 		session, _ := state.sessionByIDPointer(state.activeSessionID)
@@ -773,6 +835,7 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 		state.sftpParallel = saved.SFTPParallel
 	}
 	state.sftpKeepTimesOff = saved.SFTPKeepTimes == "off"
+	state.sftpCompressFolders = saved.SFTPCompressFolders
 	state.sftpFollowOff = saved.SFTPFollow == "off"
 	state.sftpTerminalFollow = saved.SFTPTerminalFollow
 	state.sftpPathInput = saved.SFTPPathInput
@@ -814,16 +877,19 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 		state.sftpDefaultSort = 0
 	}
 	state.filePreviewMB = normalizeFilePreviewMB(saved.FilePreviewMB)
+	state.editorTabLimit = normalizeEditorTabLimit(saved.EditorTabLimit)
 	state.customEditorPath = strings.TrimSpace(saved.CustomEditorPath)
 	if !validCustomEditorPath(state.customEditorPath) {
 		state.customEditorPath = ""
 	}
 	if state.defaultEditor == editorCustom && state.customEditorPath == "" {
-		state.defaultEditor = editorNone
+		state.defaultEditor = editorMotty
+		state.defaultEditorOpensFiles = true
 	}
-	// A -tags noupdates build never arms the automatic check, even when a saved
-	// state says it is on: the check is what reaches the release feed.
+	// A -tags noupdates build never arms the automatic check or download, even
+	// when a saved state says they are on: those are what reach the release feed.
 	state.updateAtStart = !updatesDisabled && saved.UpdateCheck != "off"
+	state.updateAutoDownload = !updatesDisabled && saved.UpdateAutoDownload
 	state.update.source = update.ParseSource(saved.UpdateSource)
 	state.closeAction = closeActionFromString(saved.CloseAction)
 	state.keepWindows = keepWindowsPolicyFromString(saved.KeepWindowsOnExit)
@@ -831,6 +897,8 @@ func (state *State) restoreSFTPSettings(saved savedState) {
 	state.trayHintShown = saved.TrayHintShown
 	state.trayIconOff = saved.TrayIconOff
 	state.jmsHandlerPrevious = saved.JMSHandlerPrevious
+	state.jmsHandlerPendingPrevious = saved.JMSHandlerPending
+	state.jmsHandlerPendingHandler = saved.JMSHandlerPendingHandler
 	state.update.skipped = saved.UpdateSkipped
 	clear(state.sftpBookmarks)
 	state.sftpBookmarks = state.sftpBookmarks[:0]

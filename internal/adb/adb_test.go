@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"motty/internal/sftpclient"
 )
 
 func TestParseDevicesIgnoresDaemonNoiseAndKeepsDeviceState(t *testing.T) {
@@ -135,6 +138,53 @@ func TestDiscoverReportsAWirelessSelectorThatIsNotInTheList(t *testing.T) {
 			}
 			if len(devices) != 1 || devices[0].Serial != "R58M123" {
 				t.Fatalf("a failed connect hid the devices adb knows: %#v", devices)
+			}
+		})
+	}
+}
+
+func TestDownloadWaitsForADBReadCompletion(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		exitCode int
+		want     string
+	}{
+		{name: "complete", want: "payload"},
+		{name: "failed after partial output", exitCode: 1, want: "previous contents"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := Runner{ADB: helperExecutable(t), Serial: "test-device"}
+			t.Setenv("MOTTY_ADB_READ_EXIT", strconv.Itoa(test.exitCode))
+			worker := sftpclient.NewWorker(func() (sftpclient.Remote, error) {
+				return sftpclient.OpenDevice(runner), nil
+			}, nil)
+			defer worker.Close()
+
+			target := filepath.Join(t.TempDir(), "file")
+			if err := os.WriteFile(target, []byte("previous contents"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !worker.Download("/file", target) {
+				t.Fatal("ADB download was not queued")
+			}
+
+			select {
+			case result := <-worker.Results():
+				var exitErr *exec.ExitError
+				if test.exitCode == 0 {
+					if result.Err != nil {
+						t.Fatal(result.Err)
+					}
+				} else if !errors.As(result.Err, &exitErr) || exitErr.ExitCode() != test.exitCode {
+					t.Fatalf("download error = %v, want exit status %d", result.Err, test.exitCode)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("ADB download did not finish")
+			}
+
+			got, err := os.ReadFile(target)
+			if err != nil || string(got) != test.want {
+				t.Fatalf("destination = %q, err = %v, want %q", got, err, test.want)
 			}
 		})
 	}
@@ -411,6 +461,23 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("MOTTY_ADB_HELPER") == "1" {
 		switch os.Args[1] {
+		case "-s":
+			switch os.Args[3] {
+			case "shell":
+				if handleLogcatHelperShell(os.Args[2], os.Args[4:]) {
+					return
+				}
+				os.Stdout.WriteString("-rw------- 1 shell shell 7 2026-12-06 11:00 /file\n")
+			case "exec-out":
+				if os.Getenv("MOTTY_ADB_READ_EXIT") == "1" {
+					os.Stdout.WriteString("pay")
+					os.Exit(1)
+				}
+				os.Stdout.WriteString("payload")
+			case "logcat":
+				handleLogcatHelperCommand(os.Args[2], os.Args[4:])
+				return
+			}
 		case "devices":
 			if output, ok := os.LookupEnv("MOTTY_ADB_HELPER_DEVICES"); ok {
 				os.Stdout.WriteString(output)
@@ -452,6 +519,25 @@ func FuzzParseDevices(f *testing.F) {
 			}
 		}
 	})
+}
+
+// The `ls` of older Android versions exits 1 when a single entry is denied. The
+// listing it printed must reach the file backend.
+func TestRunReturnsTheOutputOfAFailedCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	program := filepath.Join(t.TempDir(), "adb")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\nshift 3\nexec /bin/sh -c \"$1\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := (Runner{ADB: program, Serial: "phone-B"}).Run("echo listed; echo denied >&2; exit 1")
+	if err == nil || !strings.Contains(err.Error(), "denied") {
+		t.Fatalf("Run error = %v, want the message of the command", err)
+	}
+	if string(out) != "listed\n" {
+		t.Fatalf("Run output = %q", out)
+	}
 }
 
 func TestOpenWriteContextQuotesPathAndCancels(t *testing.T) {

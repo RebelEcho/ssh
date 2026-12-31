@@ -89,7 +89,7 @@ func (view *sftpView) compressionProtectsSelection(local bool) bool {
 		folder = &view.lfolder
 	}
 	for index := range folder.rows {
-		row := &folder.rows[index]
+		row := folder.rows[index]
 		if row.selected && view.compression.protects(local, folder.path, row.entry.Name) {
 			return true
 		}
@@ -228,6 +228,12 @@ func (state *State) canCompressSFTP(session *Session, view *sftpView) bool {
 	if view.local {
 		return sftpSelectionCompressible(view.active())
 	}
+	// The pack runs as a host command, and a container's paths mean something
+	// else there: packing inside a container is not offered until it can run in
+	// the container itself.
+	if view.container {
+		return false
+	}
 	return session.host.System != sshconn.SystemWindows && sftpSelectionCompressible(view.active())
 }
 
@@ -237,7 +243,7 @@ func (state *State) canCompressSFTP(session *Session, view *sftpView) bool {
 func sftpSelectionCompressible(folder *sftpFolder) bool {
 	count := 0
 	for index := range folder.rows {
-		row := &folder.rows[index]
+		row := folder.rows[index]
 		if !row.selected {
 			continue
 		}
@@ -308,6 +314,14 @@ func archiveLocation(local bool, directory, name string) string {
 }
 
 func (state *State) openSFTPCompressDialog(view *sftpView) {
+	// The pack runs on the host, so a container view has nothing to offer.
+	if view == nil || view.container {
+		return
+	}
+	state.openSFTPCompressDialogNow(view)
+}
+
+func (state *State) openSFTPCompressDialogNow(view *sftpView) {
 	session, ok := state.sftpSession(view)
 	if !ok || view.extracting || view.local && view.localBusy || !state.canCompressSFTP(session, view) {
 		return
@@ -383,11 +397,11 @@ func (state *State) startSFTPArchive(session *Session, view *sftpView, directory
 	} else {
 		view.busy = true
 		view.operation = sftpclient.OperationList
-		view.errorText, view.refreshStatus = "", ""
-		view.status = fmt.Sprintf(state.messages.Tools.ExtractRunningFmt, source)
+		view.errorText, view.refreshStatus = "", sftpStatus{}
+		view.status = sftpStatus{text: fmt.Sprintf(state.messages.Tools.ExtractRunningFmt, source)}
 	}
 	view.archiveSequence++
-	sequence, connection := view.archiveSequence, view.fileConnection(session)
+	sequence, commands := view.archiveSequence, state.sftpCommands(session, view)
 	results, notify := make(chan archiveResult, 1), state.notifyForView(session, view)
 	view.archiveResults = results
 	ctx, cancel := context.WithTimeout(context.Background(), extractTimeout)
@@ -398,9 +412,9 @@ func (state *State) startSFTPArchive(session *Session, view *sftpView, directory
 		var output []byte
 		var err error
 		if compress {
-			output, err = runSFTPRemoteCompression(ctx, connection, target, command, pack.processed.Store)
+			output, err = runSFTPRemoteCompression(ctx, commands, target, command, pack.processed.Store)
 		} else {
-			output, err = connection.RunCommand(ctx, command, maxExtractOutput)
+			output, err = commands.RunCommand(ctx, command, maxExtractOutput)
 		}
 		results <- archiveResult{sequence: sequence, directory: directory, sources: sources, target: target, compress: compress, output: output, err: err}
 		notify()
@@ -450,7 +464,7 @@ func (state *State) finishSFTPArchive(sessionID uint32, view *sftpView, sequence
 	}
 	if err != nil {
 		if !compress {
-			view.setItemCountStatus(state.messages.SFTPItemsFmt, len(view.active().rows))
+			view.setItemCountStatus(sftpItems, len(view.active().rows))
 		}
 		title, format := m.ExtractFailedTitle, m.ExtractFailedFmt
 		if compress {
@@ -496,11 +510,11 @@ func (state *State) finishSFTPArchive(sessionID uint32, view *sftpView, sequence
 		return
 	}
 	view.forgetListings()
-	view.refreshStatus = fmt.Sprintf(m.ExtractDoneFmt, source, folder.displayFilename(target))
+	view.refreshStatus = sftpStatus{text: fmt.Sprintf(m.ExtractDoneFmt, source, folder.displayFilename(target))}
 	if folder.path == directory {
 		state.listSFTP(view, directory)
 	} else {
 		view.status = view.refreshStatus
-		view.refreshStatus = ""
+		view.refreshStatus = sftpStatus{}
 	}
 }

@@ -1,5 +1,7 @@
 package rfb
 
+import "encoding/binary"
+
 // PixelFormat is how many bits the server is asked to spend on each pixel. The
 // picture the Sink receives is the same in every case (blue, green, red, one
 // unused byte); a smaller format only shrinks what crosses the network, at the
@@ -77,9 +79,38 @@ func (format PixelFormat) bgr(src []byte) (blue, green, red byte) {
 	return src[0], src[1], src[2]
 }
 
+// The complete 8-bit palette fits in 1 KiB. Build it from the same
+// channel ramps used for individual pixels in the other encodings.
+var pixel8BGRA = func() (table [256]uint32) {
+	for i := range table {
+		b, g, r := Pixel8.bgr([]byte{byte(i)})
+		table[i] = uint32(b) | uint32(g)<<8 | uint32(r)<<16
+	}
+	return table
+}()
+
+// packed is the colour of the pixel that starts src as one little-endian word
+// of blue, green, red and a zero byte, ready for the ZRLE tile decoder to store.
+func (format PixelFormat) packed(src []byte) uint32 {
+	switch format {
+	case Pixel16:
+		value := uint16(src[0]) | uint16(src[1])<<8
+		return uint32(expand5[value&31]) | uint32(expand6[value>>5&63])<<8 | uint32(expand5[value>>11&31])<<16
+	case Pixel8:
+		return pixel8BGRA[src[0]]
+	}
+	return uint32(src[0]) | uint32(src[1])<<8 | uint32(src[2])<<16
+}
+
 // expand writes the pixels in src, whole pixels of the wire format, to dst as
 // blue, green, red and a zero byte each; dst has room for four bytes per pixel.
 func (format PixelFormat) expand(dst, src []byte) {
+	if format == Pixel8 {
+		for i, v := range src {
+			binary.LittleEndian.PutUint32(dst[i*4:], pixel8BGRA[v])
+		}
+		return
+	}
 	size := format.size()
 	for from, to := 0, 0; from+size <= len(src); from, to = from+size, to+4 {
 		dst[to], dst[to+1], dst[to+2] = format.bgr(src[from:])

@@ -79,13 +79,33 @@ func main() {
 	if len(os.Args) > 1 {
 		port = os.Args[1]
 	}
-	private, err := hostPrivateKey()
-	if err != nil {
-		log.Fatal(err)
+	// Delay replies to reproduce slow RTT probes without delaying shell input.
+	var keepAliveReplyDelay time.Duration
+	if value := os.Getenv("E2E_KEEPALIVE_DELAY"); value != "" {
+		var err error
+		keepAliveReplyDelay, err = time.ParseDuration(value)
+		if err != nil || keepAliveReplyDelay < 0 {
+			log.Fatal("E2E_KEEPALIVE_DELAY must be a non-negative duration")
+		}
 	}
-	signer, err := ssh.NewSignerFromKey(private)
-	if err != nil {
-		log.Fatal(err)
+	// E2ESSHD_DSA_HOST_KEY=1 presents a single ssh-dss host key, standing in for
+	// old devices that offer nothing newer.
+	var signer ssh.Signer
+	if os.Getenv("E2ESSHD_DSA_HOST_KEY") == "1" {
+		var err error
+		signer, err = newDSAHostSigner()
+		if err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		private, err := hostPrivateKey()
+		if err != nil {
+			log.Fatal(err)
+		}
+		signer, err = ssh.NewSignerFromKey(private)
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 	fixture, err := prepareFixture()
 	if err != nil {
@@ -260,6 +280,7 @@ func main() {
 			// many connections the client made and which tabs shared one.
 			log.Printf("connection user=%s from=%s", conn.User(), conn.RemoteAddr())
 			remoteForwards := newRemoteForwardSet(conn)
+			remoteForwards.keepAliveReplyDelay = keepAliveReplyDelay
 			defer remoteForwards.Close()
 			go remoteForwards.Serve(requests)
 			// E2E_ONE_SESSION=1 serves one session channel per connection: the
@@ -563,12 +584,26 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, bastion *bast
 				runScpOnly(sftpRoot, payload.Command, channel)
 				return
 			}
-			ok := isStatsCommand(payload.Command)
+			script := payload.Command
+			stdinExec := isStdinShellCommand(payload.Command)
+			if stdinExec {
+				// Reply before reading stdin so the client starts sending the script.
+				request.Reply(true, nil)
+				rawScript, err := readExecStdin(channel)
+				if err != nil {
+					log.Printf("exec-stdin read error: %v", err)
+					return
+				}
+				script = string(rawScript)
+			}
+			ok := isStatsCommand(script)
 			if !ok && os.Getenv("E2E_HANG_EXEC") == "1" {
 				// A server whose commands are accepted and never answered, for
 				// watching a client give up on a probe of its own: the session
 				// must be left open rather than closed while the command runs.
-				request.Reply(true, nil)
+				if !stdinExec {
+					request.Reply(true, nil)
+				}
 				log.Printf("hang-exec %q", payload.Command)
 				select {}
 			}
@@ -576,12 +611,19 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, bastion *bast
 				// Opt-in, for checks of features that run a command on the server (such as
 				// extracting an archive). The fixture already hands out a full shell on
 				// loopback, so this adds no reach.
-				request.Reply(true, nil)
-				command := exec.Command("/bin/sh", "-c", payload.Command)
+				if !stdinExec {
+					request.Reply(true, nil)
+				}
+				var command *exec.Cmd
+				if stdinExec {
+					command = exec.Command("/bin/sh", "-s")
+				} else {
+					command = exec.Command("/bin/sh", "-c", payload.Command)
+				}
 				if login := os.Getenv("E2E_LOGIN_SHELL"); login != "" {
 					command.Env = append(os.Environ(), "SHELL="+login)
 				}
-				if ptyAsked {
+				if ptyAsked && !stdinExec {
 					// Like sshd, a command asked for with a terminal runs on one: the
 					// client's shell startup shim is such a command.
 					command.Env = append(append(command.Env, "TERM="+term), env...)
@@ -618,7 +660,12 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, bastion *bast
 				// The client's integration upload sends the script on stdin; a
 				// real sshd hands it to the command. Without the channel here the
 				// upload only creates an empty file and integration silently fails.
-				command.Stdin, command.Stdout, command.Stderr = channel, channel, channel
+				if stdinExec {
+					command.Stdin = bytes.NewReader([]byte(script))
+				} else {
+					command.Stdin = channel
+				}
+				command.Stdout, command.Stderr = channel, channel
 				status := uint32(0)
 				if err := command.Run(); err != nil {
 					status = 1
@@ -630,14 +677,21 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, bastion *bast
 				channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 				return
 			}
-			request.Reply(ok, nil)
+			if !stdinExec {
+				request.Reply(ok, nil)
+			}
 			if !ok {
+				if stdinExec {
+					channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+					channel.Close()
+					return
+				}
 				continue
 			}
 			log.Printf("resource-stats")
 			// Like the real monitor, it prints a reading and keeps printing until
 			// the client closes the session.
-			probe := gpuProbe(payload.Command)
+			probe := gpuProbe(script)
 			for second := 1; ; second++ {
 				// With E2E_ALLOW_EXEC=1 the GPU section of the real monitor command
 				// runs here, so a fake nvidia-smi on the fixture's PATH shows up.
@@ -697,6 +751,16 @@ func serve(sshConn ssh.Conn, sftpRoot string, login *loginMessage, bastion *bast
 	}
 }
 
+const maxExecStdinBytes = 64 << 10
+
+func isStdinShellCommand(command string) bool {
+	return command == "exec /bin/sh -s" || command == "/bin/sh -s"
+}
+
+func readExecStdin(r io.Reader) ([]byte, error) {
+	return io.ReadAll(io.LimitReader(r, maxExecStdinBytes))
+}
+
 func isStatsCommand(command string) bool {
 	return strings.Contains(command, "# motty-stats-v2")
 }
@@ -715,7 +779,7 @@ func gpuProbe(command string) string {
 	probe := command[begin:end]
 	if strings.HasPrefix(command, "exec /bin/sh -c '") {
 		// The monitor sent the script as a quoted shell argument.
-		probe = strings.ReplaceAll(probe, `'\''`, "'")
+		probe = strings.NewReplacer(`'\\'`, `\`, `'\''`, "'").Replace(probe)
 	}
 	return probe + "\ngpu_probe\n"
 }

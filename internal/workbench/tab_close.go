@@ -18,6 +18,9 @@ type tabsClose struct {
 	title  string
 	// session is the one pane to close when a pane, not a tab, was asked for.
 	session uint32
+	// switchTo is the choice that replaces session in its pane instead of
+	// closing the pane (see switch_connection.go).
+	switchTo *connectionChoice
 	// running names the sessions that are still connected; quiet is the "do not ask
 	// again" box.
 	running []string
@@ -92,12 +95,21 @@ func (state *State) requestCloseSession(id uint32) {
 	workspace, _, found := state.deck.PaneForSession(layoutcore.SessionID(id))
 	if state.closeConfirmOff || !found || !sessionRunning(session) ||
 		state.deck.Locked(workspace) && len(state.deck.Panes(workspace, nil)) == 1 {
-		state.closeSession(id)
-		state.leaveClosedTerminalOnly()
+		state.closeRequestedSession(id)
 		return
 	}
 	state.tabsClose = tabsClose{session: id, count: 1, running: []string{state.runningLabel(session)}}
 	state.modal = modalCloseTabs
+}
+
+// Closing the last pane also closes its tab. A locked tab will be
+// remembered by closeWorkspaceNow only after the user confirms.
+func (state *State) closeRequestedSession(id uint32) {
+	if tab, _, ok := state.deck.PaneForSession(layoutcore.SessionID(id)); ok && !state.deck.Locked(tab) && len(state.deck.Panes(tab, nil)) == 1 {
+		state.rememberClosedLocalTab(tab)
+	}
+	state.closeSession(id)
+	state.leaveClosedTerminalOnly()
 }
 
 // askCloseTabs confirms a batch or a protected tab; one unlocked tab closes
@@ -165,9 +177,12 @@ func (state *State) clickCloseTabsDialog(id gfx.ID) {
 			state.closeConfirmOff = true
 			state.save()
 		}
+		if pending.session != 0 && pending.switchTo != nil {
+			state.switchConnection(pending.session, *pending.switchTo)
+			return
+		}
 		if pending.session != 0 {
-			state.closeSession(pending.session)
-			state.leaveClosedTerminalOnly()
+			state.closeRequestedSession(pending.session)
 			return
 		}
 		state.closeTabs(pending)
@@ -205,6 +220,10 @@ func (state *State) declareCloseTabsDialog() {
 	if asking {
 		title, description = messages.CloseRunningTitle, messages.CloseRunningDescription
 	}
+	confirm := messages.CloseTabsConfirm
+	if state.tabsClose.switchTo != nil {
+		title, description, confirm = messages.SwitchConnectionTitle, messages.SwitchConnectionDescription, messages.SwitchConnection
+	}
 	bodyHeight := float32(0)
 	if asking {
 		bodyHeight = float32(20*min(len(state.tabsClose.running), 6)) + 44
@@ -225,7 +244,7 @@ func (state *State) declareCloseTabsDialog() {
 	})
 	dialog.Footer(func() {
 		state.dialogActionFooter(components.ButtonAction{ID: hitTabsCloseCancel, Label: messages.Cancel, Variant: components.ButtonSecondary},
-			components.ButtonAction{ID: hitTabsCloseConfirm, Label: messages.CloseTabsConfirm, Variant: components.ButtonDanger},
+			components.ButtonAction{ID: hitTabsCloseConfirm, Label: confirm, Variant: components.ButtonDanger},
 		)
 	})
 }

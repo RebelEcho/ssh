@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/vivaui/viva/text"
 	"motty/internal/i18n"
 	"motty/internal/sessionlog"
 )
@@ -22,7 +21,23 @@ func (state *State) sessionLogHost(record sessionlog.Record) (Host, bool) {
 }
 
 func (state *State) sessionLogTargetChanged(record sessionlog.Record, host Host) bool {
-	return record.Protocol != sessionLogProtocol(host) || record.Address != host.Address || record.Account != state.login(host) || record.Port != sessionLogPort(host)
+	// A host without a login asks for one; the record's account is offered
+	// there (sessionLogUsername) rather than compared here.
+	accountChanged := record.Account != state.login(host) && !state.asksSSHUsername(host)
+	return record.Protocol != sessionLogProtocol(host) || record.Address != host.Address || accountChanged || record.Port != sessionLogPort(host)
+}
+
+// openSessionLogHost opens host for a record. When the host asks for its
+// login, the prompt starts with the record's account, which Enter accepts. The
+// record cannot tell an account typed at the prompt from the account of this
+// computer that was used before the prompt was turned on, so it is offered,
+// never used unasked.
+func (state *State) openSessionLogHost(record sessionlog.Record, host Host) {
+	if !host.PromptUsername && state.asksSSHUsername(host) {
+		state.pendingUsername = record.Account
+	}
+	state.newHostSession(host)
+	state.pendingUsername = ""
 }
 
 func (state *State) reopenSessionLogRecord(id string) {
@@ -44,7 +59,7 @@ func (state *State) reopenSessionLogRecord(id string) {
 		return
 	}
 	if !state.sessionLogTargetChanged(record, host) {
-		state.newHostSession(host)
+		state.openSessionLogHost(record, host)
 		return
 	}
 	m := &state.messages.SessionLogs
@@ -58,7 +73,7 @@ func (state *State) reopenSessionLogRecord(id string) {
 			if !ok || !sameSessionLogTarget(current, host) || state.login(current) != account {
 				return m.TargetChangedAgain
 			}
-			state.newHostSession(current)
+			state.openSessionLogHost(record, current)
 			return ""
 		},
 	})
@@ -76,17 +91,8 @@ func (state *State) locateSessionLogHost(id string) {
 		return
 	}
 	if host, ok := state.sessionLogHost(record); ok {
-		state.selectedHostID = host.ID
-		state.hostSelections = nil
-		state.search = text.Editor{}
-		state.syncVisible()
-		for i := range state.hostGroups {
-			if hostGroupWithin(strings.TrimSpace(host.Group), state.hostGroups[i].Name) {
-				state.hostGroups[i].Expanded = true
-			}
-		}
-		state.setHostFilter(false, "")
-		state.hostRevealID = host.ID
+		state.locateHostOnHostsPage(host)
+		return
 	}
 	state.setActiveSection(sectionHosts)
 	state.save()
@@ -111,20 +117,28 @@ func (state *State) sessionLogHostOffset(id uint32, width float32) float32 {
 	return 0
 }
 
-func sessionLogMetadataSummary(record sessionlog.Record, events []sessionlog.Event) string {
+func (state *State) sessionLogMetadataSummary(record sessionlog.Record, events []sessionlog.Event) string {
 	var text strings.Builder
-	m := i18n.For(i18n.English).SessionLogs
-	fmt.Fprintf(&text, "Motty session metadata\nTarget: %s\nAddress: %s\nAccount: %s\nPort: %d\nProtocol: %s\nStarted: %s\n", record.Host, record.Address, record.Account, record.Port, sessionLogProtocolText(&m, record.Protocol), record.StartedAt.UTC().Format("2006-01-02T15:04:05Z"))
+	m := state.messages.SessionLogs
+	heading, reason := "Motty session metadata", "Reason"
+	recovered, stopped := "Recovery detected", "Recording stopped"
+	if state.language == i18n.Russian {
+		heading, reason = "Метаданные сеанса Motty", "Причина"
+		recovered, stopped = m.FieldRecovered, m.FieldStopped
+	} else if state.language != i18n.English {
+		m = i18n.For(i18n.English).SessionLogs
+	}
+	fmt.Fprintf(&text, "%s\n%s: %s\n%s: %s\n%s: %s\n%s: %d\n%s: %s\n%s: %s\n", heading, m.FieldTarget, record.Host, m.FieldAddress, record.Address, m.FieldAccount, record.Account, m.FieldPort, record.Port, m.FieldProtocol, sessionLogProtocolText(&m, record.Protocol), m.FieldStarted, record.StartedAt.UTC().Format("2006-01-02T15:04:05Z"))
 	if !record.EndedAt.IsZero() {
-		label := "Ended"
+		label := m.FieldEnded
 		if record.Reason == sessionlog.ReasonProcessRestart {
-			label = "Recovery detected"
+			label = recovered
 		} else if record.Status == sessionlog.StatusTrackingStopped {
-			label = "Recording stopped"
+			label = stopped
 		}
 		fmt.Fprintf(&text, "%s: %s\n", label, record.EndedAt.UTC().Format("2006-01-02T15:04:05Z"))
 	}
-	fmt.Fprintf(&text, "Status: %s\nReason: %s\nReconnects: %d\n", sessionLogStatusText(&m, record.Status), sessionLogReasonText(&m, record.Reason), record.ReconnectCount)
+	fmt.Fprintf(&text, "%s: %s\n%s: %s\n%s: %d\n", m.FieldStatus, sessionLogStatusText(&m, record.Status), reason, sessionLogReasonText(&m, record.Reason), m.FieldReconnects, record.ReconnectCount)
 	for _, event := range events {
 		fmt.Fprintf(&text, "%s %s; reason=%s; attempt=%d\n", event.At.UTC().Format("2006-01-02T15:04:05Z"), sessionLogEventLabel(&m, event), sessionLogReasonText(&m, event.Reason), event.Attempt)
 	}
@@ -141,7 +155,7 @@ func (state *State) copySessionLogMetadata(id string) {
 		view.statusText = state.messages.SessionLogs.Loading
 		return
 	}
-	err := state.options.SetClipboardText(sessionLogMetadataSummary(record, view.events))
+	err := state.options.SetClipboardText(state.sessionLogMetadataSummary(record, view.events))
 	view.statusDanger = err != nil
 	view.statusText = state.messages.SessionLogs.MetadataCopied
 	if err != nil {

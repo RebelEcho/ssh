@@ -56,16 +56,8 @@ func (s *State) paintDashboardHeading(c *gfx.Canvas, p *monitoring.Panel, h Host
 	header := dashboardHeadingHeight(b.Width)
 	y := b.Y
 	s.paintHostCatalogIcon(c, h, gfx.Rect{X: b.X + 4, Y: y + 7, Width: 28, Height: 28}, pal.workspace)
-	rects := s.dashboardHeadingRects(c, h, b)
-	nameW := min(float32(190), c.TextWidthWeight(h.Label, 15, gfx.WeightSemibold)+4)
-	if b.Width < 600 {
-		reserve := float32(32 + 194)
-		if canSudo {
-			reserve += 36
-		}
-		nameW = min(nameW, max(64, b.Width-reserve))
-	}
-	label := gfx.Rect{X: b.X + 42, Y: y, Width: nameW, Height: 42}
+	rects := s.dashboardHeadingRects(c, h, b, dashboardRetryShown(s, p, h, r))
+	label := rects.name
 	name := elide(c, h.Label, 15, gfx.WeightSemibold, label.Width)
 	c.Label(name, label, gfx.TextStyle{Size: 15, Color: pal.text, Weight: gfx.WeightSemibold})
 	if name != h.Label && h.ID != 0 {
@@ -78,16 +70,7 @@ func (s *State) paintDashboardHeading(c *gfx.Canvas, p *monitoring.Panel, h Host
 		port = 22
 	}
 	address := net.JoinHostPort(h.Address, strconv.Itoa(int(port)))
-	addrX := b.X + 42 + nameW + 12
-	addrW := min(float32(220), c.TextWidthWeight(address, 12, gfx.WeightRegular)+4)
-	if b.Width < 600 {
-		end := min(rects.terminal.X, rects.display.X) - 8
-		if canSudo {
-			end = rects.sudo.X - 8
-		}
-		addrW = min(addrW, max(0, end-addrX))
-	}
-	monitorLabel(c, address, gfx.Rect{X: addrX, Y: y, Width: addrW, Height: 42}, 12, pal.muted, gfx.WeightRegular)
+	monitorLabel(c, address, rects.address, 12, pal.muted, gfx.WeightRegular)
 	s.paintDashboardState(c, p, h, r, rects.retry)
 	if b.Width > 1120 {
 		end := min(rects.terminal.X, rects.display.X) - 12
@@ -135,6 +118,10 @@ func (s *State) paintDashboardState(c *gfx.Canvas, p *monitoring.Panel, h Host, 
 const (
 	dashboardSimpleRowLeast = float32(116)
 	dashboardSimpleTabInset = float32(7)
+	// The overview disk cell's mount summary line sits under the capacity note
+	// and opens the host's in-place disk view.
+	dashboardSimpleMountTop  = float32(90)
+	dashboardSimpleMountLine = float32(18)
 )
 
 func dashboardSimpleHeight(r *dashboardRow) float32 {
@@ -152,6 +139,39 @@ func dashboardSimpleHeight(r *dashboardRow) float32 {
 		return max(float32(146), 40+float32(n)*30)
 	}
 	return max(dashboardSimpleRowLeast, 40+float32(n)*30)
+}
+
+// dashboardSimpleMetricsRect is the metrics area of a simple row and how many
+// metric cells it divides into.
+func (state *State) dashboardSimpleMetricsRect(r *dashboardRow, row gfx.Rect) (gfx.Rect, int) {
+	_, data := dashboardSimpleColumns(row, state.dashboardSimpleHostColumn(row))
+	count := 0
+	for _, shown := range r.visible {
+		if shown {
+			count++
+		}
+	}
+	return gfx.Rect{X: data, Y: row.Y, Width: max(row.X+row.Width-data-48, 0), Height: row.Height}, count
+}
+
+// dashboardSimpleMetricCell returns one metric's cell inside a simple row's
+// metrics area, following the table's metric order and skipping hidden cells.
+func dashboardSimpleMetricCell(metrics gfx.Rect, count int, r *dashboardRow, metric int) (gfx.Rect, bool) {
+	if count == 0 {
+		return gfx.Rect{}, false
+	}
+	width := metrics.Width / float32(count)
+	index := 0
+	for _, shownMetric := range [5]int{0, 1, 3, 2, 4} {
+		if !r.visible[shownMetric] {
+			continue
+		}
+		if shownMetric == metric {
+			return gfx.Rect{X: metrics.X + float32(index)*width, Y: metrics.Y, Width: width, Height: metrics.Height}, true
+		}
+		index++
+	}
+	return gfx.Rect{}, false
 }
 
 // The simple view's table has three columns: the host identity, the per-host

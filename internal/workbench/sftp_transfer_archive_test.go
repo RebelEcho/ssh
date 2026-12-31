@@ -163,7 +163,7 @@ func TestFolderUploadTravelsAsOneArchiveAndUnpacksOnTheServer(t *testing.T) {
 		return nil, nil
 	}
 	fake.mu.Unlock()
-	state.queueSFTPUpload(session.files, filepath.Join(local, "site"), true)
+	state.queueSFTPUploadTo(session.files, filepath.Join(local, "site"), true, session.files.path)
 	deadline := time.Now().Add(waitBudget())
 	var archivePath string
 	for time.Now().Before(deadline) {

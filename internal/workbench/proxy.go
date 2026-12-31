@@ -26,6 +26,20 @@ func (state *State) rebuildProxyFilter() {
 			state.proxyFilteredIndices = append(state.proxyFilteredIndices, i)
 		}
 	}
+	// A removed or reassigned route may leave the product selection outside
+	// the current hub. Actions and the list must still refer to one visible
+	// route; preserve an existing visible selection by identity.
+	if state.selectedProxyID != 0 {
+		for _, index := range state.proxyFilteredIndices {
+			if state.proxies[index].ID == state.selectedProxyID {
+				return
+			}
+		}
+		state.selectedProxyID = 0
+		if len(state.proxyFilteredIndices) > 0 {
+			state.selectedProxyID = state.proxies[state.proxyFilteredIndices[0]].ID
+		}
+	}
 }
 
 // visibleProxyCount 返回当前中枢过滤视图下的路由总数
@@ -75,11 +89,16 @@ func (state *State) initProxyList() {
 	}
 }
 
-// syncProxyList keeps the list's keyboard row within visible bounds.
+// syncProxyList makes the list follow the selected route in the visible view.
 func (state *State) syncProxyList() {
-	if state.proxyList.Selected() >= state.visibleProxyCount() {
-		state.proxyList.Select(-1)
+	row := -1
+	for index := range state.visibleProxyCount() {
+		if route, ok := state.visibleProxyAt(index); ok && route.ID == state.selectedProxyID {
+			row = index
+			break
+		}
 	}
+	state.proxyList.Select(row)
 }
 
 // takeProxyListSelection adopts the row a key moved the list to.
@@ -152,9 +171,12 @@ type proxyRecord struct {
 	// Relay is the relay program of a ViaShell route, with the tokens of a proxy
 	// command; empty means defaultRelayCommand.
 	Relay string
-	label string
-	cells [4]string
-	hops  []proxyHop
+	// RelayUnconfirmed marks a ViaShell relay command imported from a host
+	// catalog. The route stays unavailable until reviewed and saved locally.
+	RelayUnconfirmed bool
+	label            string
+	cells            [4]string
+	hops             []proxyHop
 }
 
 // defaultRelayCommand connects its standard input and output to the target.
@@ -196,11 +218,12 @@ type proxyEditor struct {
 	takenTargets map[uint32]bool
 	// focusTarget asks the next declaration to put the keyboard in the target
 	// combobox, as the hand-painted dialog did when it opened.
-	focusTarget bool
-	viaShell    bool
-	relay       text.Editor
-	editing     bool
-	routeID     uint32
+	focusTarget      bool
+	viaShell         bool
+	relayUnconfirmed bool
+	relay            text.Editor
+	editing          bool
+	routeID          uint32
 	// fromHostForm remembers that the host form opened this route dialog, so
 	// closing it returns to the form instead of to the page.
 	fromHostForm bool
@@ -234,12 +257,13 @@ func (editor *proxyEditor) reset(targetID, jumpID uint32) {
 
 func (editor *proxyEditor) load(route proxyRecord) {
 	*editor = proxyEditor{
-		targetID:    route.TargetID,
-		jumpID:      route.JumpID,
-		focusTarget: true,
-		viaShell:    route.ViaShell,
-		editing:     true,
-		routeID:     route.ID,
+		targetID:         route.TargetID,
+		jumpID:           route.JumpID,
+		focusTarget:      true,
+		viaShell:         route.ViaShell,
+		relayUnconfirmed: route.ViaShell && route.RelayUnconfirmed,
+		editing:          true,
+		routeID:          route.ID,
 	}
 	relay := route.Relay
 	if relay == "" {
@@ -319,7 +343,7 @@ func (state *State) hostPickerOption(id uint32) ui.ComboboxOption {
 	}
 	detail := host.Address
 	if group := strings.TrimSpace(host.Group); group != "" {
-		detail = group + " · " + detail
+		detail = group + " / " + detail
 	}
 	return ui.ComboboxOption{Label: host.Label, Detail: detail}
 }
@@ -460,12 +484,41 @@ func (state *State) openProxyDialogForHost(targetID uint32, fromHostForm bool) {
 // proxyRouteForTarget returns the route that makes a host reachable through
 // another, if one is configured. A host is the target of at most one route.
 func (state *State) proxyRouteForTarget(targetID uint32) (proxyRecord, bool) {
-	for _, route := range state.proxies {
-		if route.TargetID == targetID {
-			return route, true
-		}
+	return state.hostCatalog.proxyRouteForTarget(targetID, 0)
+}
+
+type relayApprovalError string
+
+func (err relayApprovalError) Error() string { return string(err) }
+
+func (state *State) relayApprovalError(target string) relayApprovalError {
+	return relayApprovalError(fmt.Sprintf(state.messages.ProxyRelayUnconfirmedStatusFmt, state.messages.ProxyTitle, target))
+}
+
+// hostCopyRoute resolves the route a copy will inherit. It has no route ID
+// until saved and carries no reference to the original target or its UI state.
+func (state *State) hostCopyRoute(target Host) (proxyRecord, bool) {
+	if state.hostDialogMode != hostDialogCopy || !target.isRouteTarget() {
+		return proxyRecord{}, false
 	}
-	return proxyRecord{}, false
+	source, ok := state.hostByID(state.hostDialogID)
+	if !ok || !source.isRouteTarget() {
+		return proxyRecord{}, false
+	}
+	route, ok := state.proxyRouteForTarget(source.ID)
+	if !ok {
+		return proxyRecord{}, false
+	}
+	jump, ok := state.hostByID(route.JumpID)
+	if !ok || !jump.isSSH() {
+		return proxyRecord{}, false
+	}
+	copied := proxyRecord{TargetID: target.ID, JumpID: jump.ID, Stopped: route.Stopped, ViaShell: route.ViaShell}
+	if route.ViaShell {
+		copied.Relay = route.Relay
+		copied.RelayUnconfirmed = route.RelayUnconfirmed
+	}
+	return copied, true
 }
 
 func (state *State) openEditProxy() {
@@ -535,6 +588,7 @@ func (state *State) submitProxyDialog() {
 			} else {
 				route.ViaShell, route.Relay = false, ""
 			}
+			route.RelayUnconfirmed = false
 			state.sshSyncMark()
 			state.refreshProxies()
 			state.status = state.messages.ProxyUpdated + route.label
@@ -749,6 +803,11 @@ func (state *State) toggleProxyByID(routeID uint32) {
 		if route.ID != routeID {
 			continue
 		}
+		if route.RelayUnconfirmed {
+			target, _ := state.hostByID(route.TargetID)
+			state.status = state.relayApprovalError(target.Label).Error()
+			return
+		}
 		route.Stopped = !route.Stopped
 		state.refreshProxies()
 		state.status = state.messages.ProxyStartedStatus + route.label
@@ -849,7 +908,7 @@ func (state *State) batchToggleCheckedProxies(stopped bool) {
 	changed := 0
 	for index := range state.proxies {
 		route := &state.proxies[index]
-		if state.proxyChecked[route.ID] && route.Stopped != stopped {
+		if state.proxyChecked[route.ID] && !route.RelayUnconfirmed && route.Stopped != stopped {
 			route.Stopped = stopped
 			changed++
 		}
@@ -972,14 +1031,17 @@ func (state *State) refreshProxy(route *proxyRecord, routeIndex map[uint32]int) 
 	}
 	hops = append(hops, proxyHop{ID: target.ID, Label: target.Label, Address: targetAddr})
 	route.hops = hops
-	status := state.messages.ProxyStopped
-	if !route.Stopped {
-		status = state.messages.ProxyRunning
+	status := state.messages.ProxyRunning
+	switch {
+	case route.RelayUnconfirmed:
+		status = state.messages.ProxyRelayPendingApproval
+	case route.Stopped:
+		status = state.messages.ProxyStopped
 	}
 	route.label = labels.String()
 	jumpCell := jump.Label
 	if route.ViaShell {
-		jumpCell += " · " + state.messages.ProxyViaShellTag
+		jumpCell += " (" + state.messages.ProxyViaShellTag + ")"
 	}
 	route.cells = [4]string{target.Label, jumpCell, status, targets.String()}
 }
@@ -1067,7 +1129,7 @@ func (state *State) refreshBastionHubs() {
 		hub.Routes = append(hub.Routes, route)
 		hub.Targets = append(hub.Targets, targetHost)
 		hub.Total++
-		if !route.Stopped {
+		if !route.Stopped && !route.RelayUnconfirmed {
 			hub.Active++
 		}
 	}
@@ -1214,7 +1276,7 @@ func (state *State) toggleBastionHub(jumpID uint32) {
 	newStopped := hub.Active > 0
 
 	for i := range state.proxies {
-		if state.proxies[i].JumpID == jumpID {
+		if state.proxies[i].JumpID == jumpID && !state.proxies[i].RelayUnconfirmed {
 			state.proxies[i].Stopped = newStopped
 		}
 	}

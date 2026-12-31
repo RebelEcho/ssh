@@ -207,7 +207,7 @@ func (state *State) shutdownX11RemoteOnClose() {
 }
 
 // x11RemoteOwnsDisplay reports whether display names the listener this
-// process opened, so an SSH forwarding request naming it stays in process.
+// process opened, so SSH forwarding can distinguish it from an external X server.
 func (state *State) x11RemoteOwnsDisplay(display x11fwd.Display) bool {
 	if display.Network != "tcp" {
 		return false
@@ -630,7 +630,7 @@ func (state *State) commitX11DisplayEdit() {
 // sets the port, how local programs connect, and the devices already allowed.
 func (state *State) paintX11RemoteSettings(page *settingsPage) {
 	m := state.messages
-	settingsChoiceRow(page, m.X11Server, m.X11ServerDescription, &state.x11Server, settingsX11ServerChoices[:], state.settingsX11ServerLabel,
+	settingsChoiceRow(page, m.X11Server, "", &state.x11Server, settingsX11ServerChoices[:], state.settingsX11ServerLabel,
 		func() { state.save() }, nil)
 	description := ""
 	switch state.x11RemoteMode {
@@ -659,7 +659,7 @@ func (state *State) paintX11RemoteSettings(page *settingsPage) {
 		page.hintRow(fmt.Sprintf(m.X11RemoteCookieHintFmt, state.x11Display, state.x11AuthorityPath()))
 	}
 	if len(state.x11AllowedHosts) > 0 {
-		page.actionRowWrap(m.X11RemoteAllowedDevices, strings.Join(state.x11AllowedHosts, ", "), false,
+		page.actionRow(m.X11RemoteAllowedDevices, strings.Join(state.x11AllowedHosts, ", "), false,
 			components.ButtonAction{ID: hitSettingsX11ForgetAccess, Label: m.X11RemoteForgetDevices, Variant: components.ButtonDefault})
 	}
 }

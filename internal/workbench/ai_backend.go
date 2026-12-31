@@ -10,6 +10,7 @@ import (
 
 	"motty/internal/ai/gate"
 	"motty/internal/ai/tools"
+	"motty/internal/ai/web"
 	"motty/internal/sftpclient"
 	"motty/internal/shellkind"
 	"motty/internal/sshconn"
@@ -34,7 +35,7 @@ type aiBackend struct {
 	defaultDone <-chan struct{}
 	bindings    []aiSessionBinding
 	uploads     map[string]aiUploadFile
-	uploadRun   *aiRun
+	run         *aiRun
 
 	mu   sync.Mutex
 	sftp map[uint32]sftpclient.Remote // one per session, opened when first needed
@@ -51,6 +52,14 @@ type aiSessionBinding struct {
 }
 
 var _ gate.Backend = (*aiBackend)(nil)
+
+func (b *aiBackend) WebSearch(ctx context.Context, a tools.WebSearchArgs) (string, error) {
+	return web.Default().Search(ctx, a)
+}
+
+func (b *aiBackend) WebFetch(ctx context.Context, a tools.WebFetchArgs) (string, error) {
+	return web.Default().Fetch(ctx, a)
+}
 
 func (b *aiBackend) Sessions(ctx context.Context) ([]gate.SessionInfo, error) {
 	return aiCall(b.state, ctx, func() ([]gate.SessionInfo, error) {
@@ -133,7 +142,11 @@ func (b *aiBackend) Exec(ctx context.Context, args tools.TerminalExecArgs) (gate
 			return nil, err
 		}
 		args.Session = sessionHandle(session.ID)
-		return b.state.beginExec(args)
+		exec, err := b.state.beginAgentExec(args, ctx.Value(hubCallsKey{}) != nil)
+		if err == nil {
+			exec.run = b.run
+		}
+		return exec, err
 	})
 	if err != nil {
 		return gate.ExecResult{}, err

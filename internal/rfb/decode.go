@@ -96,6 +96,90 @@ func (client *Client) decodeScreens(sink Sink, width, height int) error {
 	return nil
 }
 
+// decodeDisplayInfo reads macOS Screen Sharing's DisplayInfo2 pseudo-rectangle:
+// a two-byte length and, of that many bytes, the framebuffer's new size, the
+// display shown (AllDisplays for all of them together) and for each display an
+// entry of 56 bytes: two scales, the id, its desktop rectangle, its rectangle
+// in the combined framebuffer, its flags and its pixel format.
+func (client *Client) decodeDisplayInfo(sink Sink) error {
+	const (
+		headerBytes = 20
+		entryBytes  = 56
+		maxDisplays = 64
+	)
+	var lengthBuf [2]byte
+	if _, err := io.ReadFull(client.r, lengthBuf[:]); err != nil {
+		return err
+	}
+	length := int(binary.BigEndian.Uint16(lengthBuf[:]))
+	if length < headerBytes || length > headerBytes+maxDisplays*entryBytes {
+		return fmt.Errorf("%w: a %d byte display description", ErrProtocol, length)
+	}
+	body := make([]byte, length)
+	if _, err := io.ReadFull(client.r, body); err != nil {
+		return err
+	}
+	width, height := int(binary.BigEndian.Uint16(body[6:])), int(binary.BigEndian.Uint16(body[8:]))
+	if width == 0 || height == 0 {
+		return fmt.Errorf("%w: a %dx%d display", ErrProtocol, width, height)
+	}
+	if err := checkSize(width, height); err != nil {
+		return err
+	}
+	count := int(binary.BigEndian.Uint16(body[18:]))
+	if count == 0 || count > maxDisplays || length != headerBytes+count*entryBytes {
+		return fmt.Errorf("%w: %d displays in a %d byte description", ErrProtocol, count, length)
+	}
+	displays := make([]Display, count)
+	for index := range count {
+		at := headerBytes + index*entryBytes
+		id := binary.BigEndian.Uint32(body[at+16:])
+		left := int(int16(binary.BigEndian.Uint16(body[at+30:])))
+		top := int(int16(binary.BigEndian.Uint16(body[at+28:])))
+		right := int(int16(binary.BigEndian.Uint16(body[at+34:])))
+		bottom := int(int16(binary.BigEndian.Uint16(body[at+32:])))
+		displayWidth, displayHeight := right-left, bottom-top
+		if id == AllDisplays || displayWidth <= 0 || displayHeight <= 0 ||
+			displayWidth > MaxDimension || displayHeight > MaxDimension || displayWidth*displayHeight > MaxPixels {
+			return fmt.Errorf("%w: a %dx%d display with id %d", ErrProtocol, displayWidth, displayHeight, id)
+		}
+		for _, other := range displays[:index] {
+			if other.ID == id {
+				return fmt.Errorf("%w: display %d twice", ErrProtocol, id)
+			}
+		}
+		displays[index] = Display{
+			ID: id, X: left, Y: top, Width: displayWidth, Height: displayHeight,
+			Main: binary.BigEndian.Uint32(body[at+36:])&1 != 0,
+		}
+	}
+	shown := binary.BigEndian.Uint32(body[10:])
+	if shown != AllDisplays {
+		found := false
+		for _, display := range displays {
+			if display.ID == shown {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: display %d shown but not listed", ErrProtocol, shown)
+		}
+	}
+	client.mu.Lock()
+	changed := width != client.width || height != client.height
+	client.width, client.height = width, height
+	if changed {
+		client.clampRegionLocked(width, height)
+	}
+	client.mu.Unlock()
+	if changed {
+		sink.Resize(width, height)
+	}
+	sink.DisplayInfo(DisplayInfo{Shown: shown, Displays: displays})
+	return nil
+}
+
 func (client *Client) decodeCopyRect(sink Sink, x, y, width, height int) error {
 	var source [4]byte
 	if _, err := io.ReadFull(client.r, source[:]); err != nil {
@@ -232,10 +316,19 @@ func (client *Client) decodeHextile(sink Sink, x, y, width, height int) error {
 // into the next message.
 type zrleSource struct {
 	r         io.Reader
+	pending   []byte
 	remaining int
 }
 
 func (source *zrleSource) Read(p []byte) (int, error) {
+	if len(source.pending) > 0 {
+		n := copy(p, source.pending)
+		source.pending = source.pending[n:]
+		if len(source.pending) == 0 {
+			source.pending = source.pending[:0]
+		}
+		return n, nil
+	}
 	if source.remaining <= 0 {
 		return 0, io.EOF
 	}
@@ -248,6 +341,14 @@ func (source *zrleSource) Read(p []byte) (int, error) {
 }
 
 func (source *zrleSource) ReadByte() (byte, error) {
+	if len(source.pending) > 0 {
+		b := source.pending[0]
+		source.pending = source.pending[1:]
+		if len(source.pending) == 0 {
+			source.pending = source.pending[:0]
+		}
+		return b, nil
+	}
 	if source.remaining <= 0 {
 		return 0, io.EOF
 	}
@@ -274,7 +375,7 @@ type zrleState struct {
 	source  zrleSource
 	inflate io.Reader
 	tile    [64 * 64 * 4]byte
-	palette [128][3]byte
+	palette [128]uint32
 	rawBuf  []byte
 	reader  zrleReader
 }
@@ -320,6 +421,26 @@ func (client *Client) decodeZRLE(sink Sink, x, y, width, height int) error {
 			sink.Update(x+left, y+top, tileWidth, tileHeight, state.tile[:tileWidth*tileHeight*4], tileWidth*4)
 		}
 	}
+	// Save any unread trailing compressed bytes (such as a Z_SYNC_FLUSH marker
+	// that flate had not yet pulled after filling its 32 KiB window) so the next
+	// ZRLE rectangle feeds them to the inflater in order. Skipping them off the
+	// wire desynchronizes subsequent rectangles, while draining through flate
+	// here would poison it with ErrUnexpectedEOF before the next block header.
+	if state.source.remaining > 0 {
+		start := len(state.source.pending)
+		if cap(state.source.pending)-start < state.source.remaining {
+			buf := make([]byte, start, start+state.source.remaining)
+			copy(buf, state.source.pending)
+			state.source.pending = buf
+		}
+		tail := state.source.pending[start : start+state.source.remaining]
+		n, err := io.ReadFull(client.r, tail)
+		state.source.remaining -= n
+		state.source.pending = state.source.pending[:start+n]
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -351,10 +472,13 @@ func (reader *zrleReader) fill() error {
 }
 
 func (reader *zrleReader) ReadByte() (byte, error) {
-	if reader.pos >= reader.end {
-		if err := reader.fill(); err != nil {
-			return 0, err
-		}
+	if reader.pos < reader.end {
+		b := reader.buf[reader.pos]
+		reader.pos++
+		return b, nil
+	}
+	if err := reader.fill(); err != nil {
+		return 0, err
 	}
 	b := reader.buf[reader.pos]
 	reader.pos++
@@ -385,20 +509,20 @@ func (reader *zrleReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// pixel reads a compressed pixel of the format asked for (see
-// PixelFormat.compressedSize) and returns its colour as blue, green, red.
-func (reader *zrleReader) pixel() (pixel [3]byte, err error) {
+// pixelValue reads a compressed pixel of the format asked for (see
+// PixelFormat.compressedSize) and returns its colour as one word of blue,
+// green, red and a zero byte, the order the tile holds it in.
+func (reader *zrleReader) pixelValue() (uint32, error) {
 	sz := reader.format.compressedSize()
 	if reader.end-reader.pos >= sz {
-		pixel[0], pixel[1], pixel[2] = reader.format.bgr(reader.buf[reader.pos : reader.pos+sz])
+		src := reader.buf[reader.pos : reader.pos+sz]
 		reader.pos += sz
-		return pixel, nil
+		return reader.format.packed(src), nil
 	}
-	if _, err = io.ReadFull(reader, reader.wire[:sz]); err != nil {
-		return pixel, err
+	if _, err := io.ReadFull(reader, reader.wire[:sz]); err != nil {
+		return 0, err
 	}
-	pixel[0], pixel[1], pixel[2] = reader.format.bgr(reader.wire[:sz])
-	return pixel, nil
+	return reader.format.packed(reader.wire[:sz]), nil
 }
 
 var errZRLE = errors.New("rfb: bad ZRLE tile")
@@ -411,14 +535,12 @@ func (state *zrleState) tileDecode(reader *zrleReader, width, height int) error 
 	}
 	pixels := width * height
 	out := state.tile[:pixels*4]
-	put := func(offset int, pixel [3]byte) {
-		out[offset], out[offset+1], out[offset+2], out[offset+3] = pixel[0], pixel[1], pixel[2], 0
-	}
+	format := reader.format
 	paletteSize := int(mode & 0x7f)
 	rle := mode&0x80 != 0
 	switch {
 	case mode == 0:
-		sz := reader.format.compressedSize()
+		sz := format.compressedSize()
 		need := pixels * sz
 		if cap(state.rawBuf) < need {
 			state.rawBuf = make([]byte, need)
@@ -427,31 +549,22 @@ func (state *zrleState) tileDecode(reader *zrleReader, width, height int) error 
 		if _, err := io.ReadFull(reader, raw); err != nil {
 			return err
 		}
-		if sz == 3 && reader.format == Pixel32 {
-			for i, o := 0, 0; i < need; i += 3 {
-				out[o] = raw[i]
-				out[o+1] = raw[i+1]
-				out[o+2] = raw[i+2]
-				out[o+3] = 0
-				o += 4
+		if sz == 3 && format == Pixel32 {
+			for i, o := 0, 0; i < need; i, o = i+3, o+4 {
+				binary.LittleEndian.PutUint32(out[o:], uint32(raw[i])|uint32(raw[i+1])<<8|uint32(raw[i+2])<<16)
 			}
 		} else {
-			for i, o := 0, 0; i < need; i += sz {
-				b, g, r := reader.format.bgr(raw[i : i+sz])
-				out[o] = b
-				out[o+1] = g
-				out[o+2] = r
-				out[o+3] = 0
-				o += 4
+			for i, o := 0, 0; i < need; i, o = i+sz, o+4 {
+				binary.LittleEndian.PutUint32(out[o:], format.packed(raw[i:i+sz]))
 			}
 		}
 	case mode == 1:
-		pixel, err := reader.pixel()
+		pixel, err := reader.pixelValue()
 		if err != nil {
 			return err
 		}
 		for offset := 0; offset < len(out); offset += 4 {
-			put(offset, pixel)
+			binary.LittleEndian.PutUint32(out[offset:], pixel)
 		}
 	case !rle && paletteSize >= 2 && paletteSize <= 16:
 		if err := state.readPalette(reader, paletteSize); err != nil {
@@ -464,25 +577,46 @@ func (state *zrleState) tileDecode(reader *zrleReader, width, height int) error 
 		if paletteSize > 4 {
 			bits = 4
 		}
+		// Each row's choices are packed from the most significant bit of its
+		// first byte and padded to a byte boundary.
+		rowBytes := (width*bits + 7) / 8
+		var rowBuf [32]byte
 		for row := 0; row < height; row++ {
-			var packed byte
-			for column := 0; column < width; column++ {
-				if column*bits%8 == 0 {
-					if packed, err = reader.ReadByte(); err != nil {
-						return err
+			line := rowBuf[:rowBytes]
+			if _, err := io.ReadFull(reader, line); err != nil {
+				return err
+			}
+			offset := row * width * 4
+			switch bits {
+			case 1:
+				for column := 0; column < width; column++ {
+					choice := int(line[column>>3]>>(7-uint(column&7))) & 1
+					binary.LittleEndian.PutUint32(out[offset:], state.palette[choice])
+					offset += 4
+				}
+			case 2:
+				for column := 0; column < width; column++ {
+					choice := int(line[column>>2]>>(6-2*uint(column&3))) & 3
+					if choice >= paletteSize {
+						return errZRLE
 					}
+					binary.LittleEndian.PutUint32(out[offset:], state.palette[choice])
+					offset += 4
 				}
-				shift := 8 - bits - column*bits%8
-				choice := int(packed>>shift) & (1<<bits - 1)
-				if choice >= paletteSize {
-					return errZRLE
+			default:
+				for column := 0; column < width; column++ {
+					choice := int(line[column>>1]>>(4-4*uint(column&1))) & 15
+					if choice >= paletteSize {
+						return errZRLE
+					}
+					binary.LittleEndian.PutUint32(out[offset:], state.palette[choice])
+					offset += 4
 				}
-				put((row*width+column)*4, state.palette[choice])
 			}
 		}
 	case rle && paletteSize == 0:
 		for position := 0; position < pixels; {
-			pixel, err := reader.pixel()
+			pixel, err := reader.pixelValue()
 			if err != nil {
 				return err
 			}
@@ -493,9 +627,11 @@ func (state *zrleState) tileDecode(reader *zrleReader, width, height int) error 
 			if run > pixels-position {
 				return errZRLE
 			}
-			for end := position + run; position < end; position++ {
-				put(position*4, pixel)
+			end := (position + run) * 4
+			for offset := position * 4; offset < end; offset += 4 {
+				binary.LittleEndian.PutUint32(out[offset:], pixel)
 			}
+			position += run
 		}
 	case rle && paletteSize >= 2:
 		if err := state.readPalette(reader, paletteSize); err != nil {
@@ -512,12 +648,16 @@ func (state *zrleState) tileDecode(reader *zrleReader, width, height int) error 
 					return err
 				}
 			}
-			if int(choice&0x7f) >= paletteSize || run > pixels-position {
+			index := int(choice & 0x7f)
+			if index >= paletteSize || run > pixels-position {
 				return errZRLE
 			}
-			for end := position + run; position < end; position++ {
-				put(position*4, state.palette[choice&0x7f])
+			pixel := state.palette[index]
+			end := (position + run) * 4
+			for offset := position * 4; offset < end; offset += 4 {
+				binary.LittleEndian.PutUint32(out[offset:], pixel)
 			}
+			position += run
 		}
 	default:
 		return fmt.Errorf("%w: subencoding %d", errZRLE, mode)
@@ -527,7 +667,7 @@ func (state *zrleState) tileDecode(reader *zrleReader, width, height int) error 
 
 func (state *zrleState) readPalette(reader *zrleReader, size int) error {
 	for index := 0; index < size; index++ {
-		pixel, err := reader.pixel()
+		pixel, err := reader.pixelValue()
 		if err != nil {
 			return err
 		}

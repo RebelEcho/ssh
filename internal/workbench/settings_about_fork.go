@@ -22,9 +22,9 @@ var (
 func (page *settingsPage) paintForkFacts() {
 	m := page.state.messages
 	page.pair(func() {
-		page.factTile(iconStar, m.About.Maintainer, aboutMaintainerName)
+		page.factTile(iconStar, m.About.Maintainer, aboutMaintainerName, "")
 	}, func() {
-		page.factTile(iconShield, m.About.BuildKind, m.About.BuildKindValue)
+		page.factTile(iconShield, m.About.BuildKind, m.About.BuildKindValue, "")
 	})
 }
 

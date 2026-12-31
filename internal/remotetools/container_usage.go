@@ -89,6 +89,11 @@ func ParseContainerUsages(output []byte) ([]ContainerUsage, error) {
 			continue
 		}
 		parts := strings.SplitN(line, "|", 7)
+		if len(parts) == 7 && strings.TrimSpace(parts[1]) == "--" {
+			// Docker could not sample this container, for example because it was
+			// removed meanwhile. The row may lack its ID; the others are good.
+			continue
+		}
 		if len(parts) != 7 || !containerIDPattern.MatchString(parts[0]) {
 			return nil, &Failure{Message: line, Err: ErrMalformed}
 		}
@@ -98,15 +103,20 @@ func ParseContainerUsages(output []byte) ([]ContainerUsage, error) {
 		}
 		used, limit, found := strings.Cut(parts[2], " / ")
 		used, limit = strings.TrimSpace(used), strings.TrimSpace(limit)
-		if !found || used == "" || limit == "" {
+		if !found || used == "" {
 			return nil, &Failure{Message: line, Err: ErrMalformed}
 		}
 		memory, ok := parseContainerPercent(parts[3])
-		if !ok || !containerIORates(parts[4]) || !containerIORates(parts[5]) {
+		netIO, blockIO, pids := strings.TrimSpace(parts[4]), strings.TrimSpace(parts[5]), strings.TrimSpace(parts[6])
+		// A CRI runtime reports memory and CPU without a limit, network/block
+		// totals or the PID count; those cells stay empty when unavailable.
+		if !ok || netIO != "" && !containerIORates(netIO) || blockIO != "" && !containerIORates(blockIO) {
 			return nil, &Failure{Message: line, Err: ErrMalformed}
 		}
-		if _, err := strconv.Atoi(strings.TrimSpace(parts[6])); err != nil {
-			return nil, &Failure{Message: line, Err: ErrMalformed}
+		if pids != "" {
+			if _, err := strconv.Atoi(pids); err != nil {
+				return nil, &Failure{Message: line, Err: ErrMalformed}
+			}
 		}
 		list = append(list, ContainerUsage{
 			ID: parts[0], CPUPercent: cpu,
@@ -160,8 +170,9 @@ func ContainerNetIOBytes(value string) (uint64, bool) {
 }
 
 // parseDockerByteCount reads one side of docker stats' NET I/O or BLOCK I/O
-// figure ("648B", "1.2kB", "4.21 GB"), tolerating the SI and IEC spellings the
-// CLI has used. A negative or malformed figure is rejected rather than clamped.
+// figure ("648B", "1.2kB", "4.21 GB"). Docker prints both in SI units, where a
+// kB is 1000 bytes; the IEC spellings (KiB) count in 1024s. A negative or
+// malformed figure is rejected rather than clamped.
 func parseDockerByteCount(value string) (uint64, bool) {
 	value = strings.TrimSpace(value)
 	end := 0
@@ -184,15 +195,25 @@ func parseDockerByteCount(value string) (uint64, bool) {
 	switch strings.ToLower(strings.TrimSpace(value[end:])) {
 	case "", "b":
 		multiplier = 1
-	case "kb", "kib":
+	case "kb":
+		multiplier = 1e3
+	case "mb":
+		multiplier = 1e6
+	case "gb":
+		multiplier = 1e9
+	case "tb":
+		multiplier = 1e12
+	case "pb":
+		multiplier = 1e15
+	case "kib":
 		multiplier = 1 << 10
-	case "mb", "mib":
+	case "mib":
 		multiplier = 1 << 20
-	case "gb", "gib":
+	case "gib":
 		multiplier = 1 << 30
-	case "tb", "tib":
+	case "tib":
 		multiplier = 1 << 40
-	case "pb", "pib":
+	case "pib":
 		multiplier = 1 << 50
 	default:
 		return 0, false

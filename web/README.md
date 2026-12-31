@@ -13,17 +13,30 @@ go build -o /tmp/motty-relay ./cmd/motty-relay
 (cd tools/e2esshd && go build -o /tmp/e2esshd .)   # any SSH server works
 
 /tmp/e2esshd 2222
-/tmp/motty-relay -listen 127.0.0.1:8090 -static build/web -token spike
+# Set MOTTY_PASSWORD in the environment before starting the relay.
+/tmp/motty-relay -listen 127.0.0.1:8090 -static build/web
 ```
 
-Open `http://127.0.0.1:8090/full.html?token=spike`, search for
-`user@host:port`, and connect. For a deployment that is not a single loopback
-user, set `MOTTY_PASSWORD`: the relay then serves a login page (with the
-Motty mark) and keeps a signed-in browser on an HttpOnly session cookie for
-seven days. Three wrong passwords make the login ask for a code as well; after
-five it pauses new attempts. Behind TLS, set `MOTTY_SECURE_COOKIES=1` so
-the cookie is Secure. `/logout` ends the session and `/healthz` is public for
-orchestrators. The relay:
+Open `http://127.0.0.1:8090/`, sign in, search for `user@host:port`, and
+connect. The relay requires credentials even on loopback. Set
+`MOTTY_PASSWORD` for the browser login. The HttpOnly session cookie lasts
+seven days. After three wrong passwords the login asks for a code, and
+after five it pauses new attempts. `/logout` ends the session. For development
+you can instead set `MOTTY_TOKEN` and open `/full.html?token=...`. Use a
+random token and keep URLs containing it private.
+
+Serve the page and WebSockets from the same origin. Each upgrade requires a
+single matching `Origin`, including scheme and port. A loopback listener
+accepts only `localhost` and loopback IPs by default. Behind a reverse proxy,
+preserve the original `Host` (including any non-default port) and `Origin`.
+Set `MOTTY_PUBLIC_HOST=relay.example.com` to restrict requests to that host
+or to serve a public name through a loopback listener. Include any non-default
+port, for example `relay.example.com:8443`. For HTTPS set
+`MOTTY_SECURE_COOKIES=1` even in token mode so the relay checks for HTTPS
+origins. Health checks at `/healthz` need no credentials but must use an
+allowed Host.
+
+The relay:
 
 - serves the page and the `.wasm` with `application/wasm`; the build also
   writes `motty-full.wasm.br` and `.gz`, which the relay sends to browsers that
@@ -35,7 +48,6 @@ orchestrators. The relay:
   never dials the forward's destination, the page's SSH connection does;
 - serves `GET /shell?token=...&cols=..&rows=..` as a PTY running this machine's
   login shell, so the page's local terminal works. `-shell` defaults to true;
-  a listener that is not loopback refuses to start without a token, and
   `-shell=false` removes the endpoint;
 - keeps all of the page's state under `-data` (`build/web-data` by default):
   `config.db` holds the configuration records, `known_hosts` the trusted keys,
@@ -43,7 +55,9 @@ orchestrators. The relay:
   history, `session-logs.db` the connection journal. The relay is the
   authority: `GET /state` loads the page's read-through cache and
   `POST /state/commit` commits every record change to the SQLite database
-  before returning; `/known-hosts`, `/vault`, `/vault-key`, `/history`,
+  before returning; `POST /state/merge` persists records received from cloud
+  sync, and `/state/observe`, `/state/prune` and `/state/stamp` keep the
+  relay's clock and tombstones authoritative; `/known-hosts`, `/vault`, `/vault-key`, `/history`,
   `/sessionlog/*`, `/rdp-pins`, `/ai/sql` and `/ai/run` are called over the
   same authenticated origin. Point `-data` at a directory containing a desktop
   `config.db` (as `config.db`) to start the page from that configuration. The
@@ -73,24 +87,36 @@ Open `http://127.0.0.1:8090/`, sign in, and use the page. Everything the
 container saves lives in the `/data` volume (`config.db`, `known_hosts`,
 `rdp_certificates`, `vault.json`, `vault.key`, `history.db`,
 `session-logs.db`), so a named volume survives image upgrades; a host
-directory works too (`-v $PWD/motty-data:/data`, owned by uid 1000). The image runs as uid 1000 and refuses to start on its non-loopback
-listener without a login. Put TLS in front of it (a reverse proxy) before
-exposing it, and pass `-e MOTTY_SECURE_COOKIES=1` there: the session, the
-saved passwords and the shell are only as private as the transport.
+directory works too (`-v $PWD/motty-data:/data`, owned by uid 1000). The
+image runs as uid 1000 and requires a password or token. Before exposing it,
+configure a TLS reverse proxy as described above and pass
+`-e MOTTY_SECURE_COOKIES=1` to the container.
 `-shell=false` removes the container's local shell.
 
 ## What works
 
 - Browser login: a password on the server, an HttpOnly session cookie, a code
-  after three wrong attempts, and `/logout`. Without `MOTTY_PASSWORD` a
-  loopback deployment keeps the `?token=` development mode.
+  after three wrong attempts, and `/logout`. Token mode requires an explicit
+  `MOTTY_TOKEN` or `-token` instead.
 - The whole workbench UI: host list, settings, tabs, terminal, dialogs.
 - Hosts and settings persist on the relay: a reload, or another browser on the
   same relay, gets them back. Host keys the user trusts, passwords the user
   saves, command history (once 记住命令 is on) and the session journal persist
-  the same way; device-local layout stays in the browser.
+  the same way; device-local layout stays in the browser. The cloud-sync
+  account and its category selection are shared by every browser through the
+  relay, while its password stays in the relay's vault and none of it is
+  uploaded as part of the synced configuration.
+- The browser encrypts and merges backups locally. It sends storage credentials
+  and encrypted files to the same-origin `POST /sync` endpoint over the relay
+  connection. Use HTTPS outside loopback. The relay performs connection tests
+  and reads and writes for WebDAV, S3, snippets and Git repositories. Storage
+  addresses (including localhost) resolve from the relay. Use a GitHub token
+  for Gist in Web mode. The relay does not use its own GitHub CLI login.
 - SSH: host-key confirmation, password and keyboard-interactive prompts, PTY
   sessions, terminal input and output.
+- Telnet: the relay dials the device through the same direct session stream
+  (`dial_direct`) as remote-forward destinations, so the device sees the
+  relay's network.
 - Quick connect (`user@host:port`) and the terminal tab.
 - Port forwards. A page cannot bind a port, so a local forward's listener runs
   on the relay and each connection is carried over the page's SSH connection;

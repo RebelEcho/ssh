@@ -69,6 +69,11 @@ func (t *Terminal) Write(p []byte) (int, error) {
 	// Everything written from this buffer arrived together, so it shares one
 	// stamped time; see clockNow.
 	t.clockValid = false
+	redrawTail := t.promptRedrawTail
+	t.promptRedrawTail = false
+	t.promptRedrawn, t.promptRedrawWrite, t.promptRedrawPrinted = false, false, false
+	t.promptRedrawReady, t.promptRedrawCommand = false, false
+	t.promptRedrawTracking = t.promptRedraw || redrawTail
 	for i := 0; i < len(p); {
 		if t.state == stGround && t.utf8n == 0 && t.charsets[t.gl] == charsetASCII {
 			// The run check stays ahead of the scan: behind it, the scan's
@@ -98,6 +103,7 @@ func (t *Terminal) Write(p []byte) (int, error) {
 		t.feed(p[i])
 		i++
 	}
+	t.finishPromptRedraw(redrawTail)
 	// Track the rows of a multiline edit buffer, including one the line editor
 	// repainted after recalling a history entry.
 	t.noteEditedRow()
@@ -358,6 +364,7 @@ func (t *Terminal) control(b byte) {
 		}
 	case 0x08: // BS
 		t.pend = false
+		t.crAtStart = false
 		if t.cx > 0 {
 			t.cx--
 			t.notePromptColumn()
@@ -374,6 +381,16 @@ func (t *Terminal) control(b byte) {
 			t.cx = 0
 		}
 	case 0x0D: // CR
+		if !t.onAlt && !t.crAtStart {
+			// Follow the cell just printed if a resize splits a CRLF.
+			// At the right edge a pending wrap or disabled autowrap
+			// leaves the cursor on that cell instead of one past it.
+			t.crAnchor = max(t.cx-1, 0)
+			if t.pend || !t.modes.Autowrap && t.cx == t.cols-1 {
+				t.crAnchor = t.cx
+			}
+			t.crAtStart = true
+		}
 		t.pend = false
 		t.cx = 0
 		t.notePromptColumn()
@@ -406,6 +423,7 @@ func (l *line) recordTab(start, end int) {
 
 func (t *Terminal) tabForward(n int) {
 	t.pend = false
+	t.crAtStart = false
 	for ; n > 0; n-- {
 		x := t.cx + 1
 		for x < t.cols-1 && !t.tabs[x] {
@@ -417,6 +435,7 @@ func (t *Terminal) tabForward(n int) {
 
 func (t *Terminal) tabBackward(n int) {
 	t.pend = false
+	t.crAtStart = false
 	for ; n > 0; n-- {
 		x := t.cx - 1
 		for x > 0 && !t.tabs[x] {
@@ -635,6 +654,13 @@ func (t *Terminal) endOSC() {
 		// indistinguishable from the shell's own.
 		own := t.promptToken != ""
 		value := string(text)
+		// A shell prompt marker starts a new prompt even when it comes from a
+		// nested shell this session does not own: programs waiting on the
+		// previous prompt are gone. The status protocol's OSC 133 A carries no
+		// session token.
+		if strings.HasPrefix(value, "A") && (len(value) == 1 || value[1] == ';') {
+			t.DropTransientProgramStatus()
+		}
 		if value == "A"+suffix {
 			t.inputStartSet = false
 			t.markPromptStart(own)
@@ -650,12 +676,16 @@ func (t *Terminal) endOSC() {
 		}
 		if value == "B"+suffix {
 			t.markInputStart(own)
+			if own {
+				t.promptRedrawReady = true
+			}
 			if t.promptReadyFn != nil {
 				t.promptReadyFn()
 			}
 		}
 		if value == "C"+suffix {
 			if own {
+				t.promptRedrawCommand = true
 				// Observe C while promptActive still identifies the input row.
 				// The recorder uses it to recover after a resize redraw that did
 				// not emit another A marker.
@@ -674,6 +704,9 @@ func (t *Terminal) endOSC() {
 			}
 		}
 		if strings.HasPrefix(value, "D;") && strings.HasSuffix(value, suffix) {
+			if own {
+				t.promptRedrawCommand = true
+			}
 			t.inputStartSet, t.inputSawText = false, false
 			t.promptActive, t.promptDrawing, t.promptWrote, t.promptStale = false, false, false, false
 			t.dropPromptRows()
@@ -686,13 +719,13 @@ func (t *Terminal) endOSC() {
 					t.commandFinishedFn(code)
 				}
 				if own {
-					// Record the block against the rows the command actually
-					// left behind, before the prompt break moves the cursor.
-					t.commandMarker(commandMarkerDone)
+					// End an unterminated last row first: the prompt then starts
+					// below it, so the block can include that row as output.
 					if t.commandRunning {
 						t.commandRunning = false
 						t.finishCommandLine()
 					}
+					t.commandMarker(commandMarkerDone)
 				}
 			}
 		}
@@ -712,6 +745,8 @@ func (t *Terminal) endOSC() {
 		}
 	case 52:
 		t.osc52(text)
+	case 7501:
+		t.osc7501(text)
 	case 1337:
 		if t.itermImage(text) {
 			// The decoder reads the payload in place; the next escape sequence

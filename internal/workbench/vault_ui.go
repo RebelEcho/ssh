@@ -92,6 +92,10 @@ func hostSecretName(catalogID, part string) string { return "host:" + catalogID 
 func quickConnectCredentialName(protocol hostProtocol, address string) string {
 	kind := "ssh"
 	switch protocol {
+	case protocolSFTP:
+		kind = "sftp"
+	case protocolFTP:
+		kind = "ftp"
 	case protocolTelnet:
 		kind = "telnet"
 	case protocolVNC:
@@ -150,13 +154,41 @@ func (state *State) passwordName(session *Session) string {
 
 func vncSystemPasswordPart(username string) string { return "vnc-system-password:" + username }
 
+// rdpRedirectPasswordPart is the password of an account an RDP server
+// redirected the host's login to: a password of its own, never the host's.
+// It is never saved: the question for it offers no save box (see
+// updatePasswordCanSave), so the name only keeps the host's password and its
+// shared password from answering it.
+func rdpRedirectPasswordPart(account string) string { return "rdp-redirect-password:" + account }
+
 func passwordPart(host Host, endpoint sshconn.Endpoint) string {
 	if host.Protocol == protocolVNC {
 		if username, ok := strings.CutPrefix(endpoint.User, vncAccountPrefix); ok {
 			return vncSystemPasswordPart(username)
 		}
 	}
+	if account, ok := rdpRedirectAccount(host, endpoint); ok {
+		return rdpRedirectPasswordPart(account)
+	}
 	return hostPasswordPart
+}
+
+// rdpRedirectAccount reports the account a password question of an RDP host
+// is about when it is not the host's own: one a server redirected the login to
+// (see desktopConn.askAccount).
+// isRedirectedAccountQuestion reports the question of a session's own RDP
+// connection for an account a redirection named.
+func isRedirectedAccountQuestion(session *Session) bool {
+	_, redirected := rdpRedirectAccount(session.host, session.endpoint)
+	return redirected && session.role == sshconn.EndpointTarget
+}
+
+func rdpRedirectAccount(host Host, endpoint sshconn.Endpoint) (string, bool) {
+	if host.Protocol != protocolRDP {
+		return "", false
+	}
+	account, ok := strings.CutPrefix(endpoint.User, rdpAccountPrefix)
+	return account, ok && account != host.User
 }
 
 func (state *State) otpSecretName(session *Session) string {
@@ -166,6 +198,12 @@ func (state *State) otpSecretName(session *Session) string {
 // aiKeySecretName is where the API key of an AI provider is kept. The provider
 // ID is random, so the name is the same on every computer the vault syncs to.
 func aiKeySecretName(providerID string) string { return "aikey:" + providerID }
+
+// aiHeaderValuesSecretName is where a provider's custom header values are kept:
+// a JSON list of {name, value} matching the record's header names. The names
+// are config; the values authenticate the request, so they are vault material
+// like the key and the proxy password.
+func aiHeaderValuesSecretName(providerID string) string { return "aikey:" + providerID + ":headers" }
 
 // aiProxyPasswordSecretName is where a provider's proxy password is kept. It
 // shares the aikey: prefix so the sync engine treats it as AI configuration and
@@ -253,6 +291,12 @@ type autofillResult uint8
 const (
 	autofillNone autofillResult = iota
 	autofillSent
+	// autofillUnlockPrompt means the Bitwarden vault is locked and the unlock
+	// form has been opened; the connection waits for it.
+	autofillUnlockPrompt
+	// autofillPending means a background Bitwarden lookup is still running;
+	// the connection waits for its result.
+	autofillPending
 )
 
 type otpEndpoint struct {
@@ -287,8 +331,15 @@ func (state *State) autofill(session *Session) autofillResult {
 		return autofillNone
 	}
 	name, kind := state.promptSecret(session, totpName)
+	if session.phase == sshconn.PhasePasswordPrompt && session.role == sshconn.EndpointTarget && session.redialPassword.id != "" {
+		if !state.resumeSSHPassword(session, totpName) || kind != secretPassword {
+			return autofillNone
+		}
+		name = credentialSecretName(state.passwordCredential)
+	}
 	var value string
-	if kind == secretPassword && session.role == sshconn.EndpointTarget && session.host.linkPassword != "" {
+	_, redirected := rdpRedirectAccount(session.host, session.endpoint)
+	if kind == secretPassword && session.role == sshconn.EndpointTarget && session.host.linkPassword != "" && !redirected {
 		value = session.host.linkPassword
 		session.host.linkPassword = ""
 		name = ""
@@ -298,6 +349,40 @@ func (state *State) autofill(session *Session) autofillResult {
 			name = ""
 		}
 		session.inheritedPasswordName, session.inheritedPassword = "", ""
+	}
+	if value == "" && kind == secretPassword && state.bitwardenAuth(session) {
+		// A Bitwarden host keeps no password in Motty's vault: read it from the
+		// Bitwarden vault for this endpoint. The CLI call runs on a goroutine so
+		// the window thread never waits for it; its result is picked up by the
+		// next autofill of this prompt. A failure opens the password dialog with
+		// the reason instead of a blank field.
+		lookup := state.bitwarden.lookups[session.ID]
+		if lookup == nil || lookup.prompt != session.prompt || lookup.conn != session.conn {
+			if state.bitwardenSessionKey() == "" {
+				if state.bitwarden.unlockBusy {
+					return autofillPending
+				}
+				state.openBitwardenUnlockForm(session)
+				return autofillUnlockPrompt
+			}
+			state.startBitwardenLookup(session)
+			return autofillPending
+		}
+		if !lookup.done {
+			return autofillPending
+		}
+		delete(state.bitwarden.lookups, session.ID)
+		if errors.Is(lookup.err, errBitwardenLocked) {
+			state.bitwarden.session = ""
+			state.openBitwardenUnlockForm(session)
+			return autofillUnlockPrompt
+		}
+		if lookup.err != nil {
+			state.passwordError = lookup.err.Error()
+			return autofillNone
+		}
+		value = lookup.password
+		name = ""
 	}
 	if value == "" {
 		vaultFile := state.secrets.vault
@@ -321,9 +406,15 @@ func (state *State) autofill(session *Session) autofillResult {
 		} else {
 			session.conn.SubmitPassword(password)
 		}
-		session.typedPendingName, session.typedPendingValue = state.passwordName(session), value
+		if _, redirected := rdpRedirectAccount(session.host, session.endpoint); !redirected {
+			// Sibling tabs borrow the host's own password, not a redirected account's.
+			session.typedPendingName, session.typedPendingValue = state.passwordName(session), value
+		}
 		if isCombinedOTPQuestion(session.questions) {
 			session.recordOTPSent()
+		}
+		if state.passwordCredential != "" {
+			state.stageCredentialBinding(session, state.passwordBindableHostID(session), state.passwordCredential)
 		}
 		// Refusal of a combined answer does not tell us which factor failed.
 		if totpName != "" {
@@ -374,20 +465,12 @@ func (state *State) canAutofill(session *Session, status sshconn.Status) bool {
 	return err == nil && found
 }
 
-// forgetRefusedSecret drops a saved secret the server has just refused, so the
-// next question is the user's and the stale one is not tried again.
-func (state *State) forgetRefusedSecret(session *Session, name string) bool {
-	if session.filledSecret == "" || session.filledSecret != name || state.secrets.vault == nil {
+// takeFilledSecret reports an autofill only on the first retry of that secret.
+func (session *Session) takeFilledSecret(name string) bool {
+	if name == "" || session.filledSecret != name {
 		return false
 	}
 	session.filledSecret = ""
-	if strings.HasPrefix(name, credentialSecretName("")) {
-		// Other hosts use it too, and one host that refuses it says nothing about
-		// the rest. The user changes it in Settings.
-		state.status = state.messages.Credentials.StatusRefused
-		return false
-	}
-	_ = state.secrets.vault.Delete(name)
 	return true
 }
 
@@ -411,6 +494,9 @@ func (session *Session) forgetTypedPassword() {
 }
 
 func (state *State) stageSecret(session *Session, name, value string) {
+	if isRedirectedAccountQuestion(session) {
+		return // never saved, and the host's own staged password stays
+	}
 	session.pendingSecretName, session.pendingSecretValue = "", ""
 	session.pendingCredentialHostID, session.pendingCredentialID = 0, ""
 	if state.secrets.canSave && state.secrets.save && value != "" {
@@ -420,6 +506,12 @@ func (state *State) stageSecret(session *Session, name, value string) {
 
 // stageCredentialBinding 暂存待绑定到主机的共享凭证，待服务器认证通过后正式生效。
 func (state *State) stageCredentialBinding(session *Session, hostID uint32, credID string) {
+	if session != nil && state.bitwardenAuth(session) {
+		return // a Bitwarden host never binds a Motty credential
+	}
+	if isRedirectedAccountQuestion(session) {
+		return // nothing to bind, and the host's own staged password stays
+	}
 	session.pendingSecretName, session.pendingSecretValue = "", ""
 	session.pendingCredentialHostID, session.pendingCredentialID = 0, ""
 	if state.secrets.canSave && state.secrets.save && hostID != 0 && credID != "" {
@@ -712,9 +804,8 @@ func (state *State) clickVaultSettings(id gfx.ID) bool {
 }
 
 // paintSecuritySettings is the Security category: the local session journal
-// first, then the Saved passwords group when this computer has a vault. The
-// journal group must paint even without a vault, so the two are not guarded
-// together.
+// followed by the Saved passwords card. The card remains available for the
+// session-only SSH agent even when no vault has been created.
 func (state *State) paintSecuritySettings(page *settingsPage) {
 	m := state.messages
 	page.groups(func() {
@@ -722,6 +813,7 @@ func (state *State) paintSecuritySettings(page *settingsPage) {
 		state.paintSessionLogSettingsGroup(page)
 		vaultFile := state.secrets.vault
 		if vaultFile == nil {
+			state.paintVaultSSHAgentSettingsGroup(page, m.SettingsVaultEmpty, true)
 			return
 		}
 		convert, count := vaultFile.NeedsConversion(), vaultFile.Len()
@@ -737,14 +829,10 @@ func (state *State) paintSecuritySettings(page *settingsPage) {
 			actions = append(actions, components.ButtonAction{ID: hitSettingsVaultConvert, Label: m.SettingsVaultConvert})
 		}
 		actions = append(actions, components.ButtonAction{ID: hitSettingsVaultForget, Label: m.SettingsVaultForgetAll, Variant: components.ButtonDefault})
-		page.group(m.SettingsGroupSecurity, func() {
-			page.actionRow(m.SettingsVault, description, count == 0, actions...)
-		})
+		state.paintVaultSSHAgentSettingsGroup(page, description, count == 0, actions...)
 	})
 }
 
-// withError is a dialog body's height with the one-line error under it, when
-// there is one.
 func withError(height float32, problem string) float32 {
 	if problem != "" {
 		return height + 30

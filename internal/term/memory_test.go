@@ -1,11 +1,63 @@
 package term
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 	"testing"
 	"weak"
 )
+
+// An unlimited history is an explicit opt-in: it keeps every line the terminal
+// scrolled off, even past the byte budget that bounds a finite scrollback.
+func TestUnlimitedScrollbackRetainsEveryLinePastByteBudget(t *testing.T) {
+	terminal := New(500, 4, UnlimitedScrollback)
+	terminal.histBudget = 64 << 10
+	const total = 600
+	for i := range total {
+		terminal.Write([]byte(fmt.Sprintf("line-%04d-%s\r\n", i, strings.Repeat("x", 480))))
+	}
+	checkInvariants(t, terminal)
+	const want = total - 3 // four screen rows hold the last lines
+	if got := terminal.Scrollback(); got != want {
+		t.Fatalf("scrollback = %d, want %d (bytes=%d)", got, want, terminal.histBytes)
+	}
+	if terminal.histBytes <= terminal.histBudget {
+		// The explicit field is ignored once the history is unlimited; this
+		// guards the test's premise that it overflowed a finite budget.
+		t.Fatalf("test history is only %d bytes, did not pass the finite budget", terminal.histBytes)
+	}
+	for _, marker := range []string{"line-0000-", "line-0300-", fmt.Sprintf("line-%04d-", total-1)} {
+		if matches, _ := terminal.Search(nil, marker, 1); len(matches) != 1 {
+			t.Fatalf("history lost %q: %+v", marker, matches)
+		}
+	}
+	terminal.Scroll(terminal.Scrollback())
+	if terminal.ViewOffset() != want {
+		t.Fatalf("view offset = %d, want %d", terminal.ViewOffset(), want)
+	}
+}
+
+// The default line count is a cap, not a fixed buffer size: an unlimited
+// history keeps lines well past DefaultScrollback so the oldest output of a
+// long session remains reachable.
+func TestUnlimitedScrollbackRetainsPastTheDefaultLineCount(t *testing.T) {
+	terminal := New(120, 4, UnlimitedScrollback)
+	terminal.Write([]byte("oldest-marker\r\n"))
+	const extra = 1000
+	line := []byte(strings.Repeat("x", 120) + "\r\n")
+	for range DefaultScrollback + extra {
+		terminal.Write(line)
+	}
+	checkInvariants(t, terminal)
+	const want = 1 + DefaultScrollback + extra - 3
+	if got := terminal.Scrollback(); got != want || got <= DefaultScrollback {
+		t.Fatalf("scrollback = %d, want %d (past default %d)", got, want, DefaultScrollback)
+	}
+	if matches, _ := terminal.Search(nil, "oldest-marker", 1); len(matches) != 1 {
+		t.Fatalf("oldest line was dropped from unlimited history: %+v", matches)
+	}
+}
 
 // collected reports whether ref became unreachable. Collection needs more than
 // one cycle when a value was still on a stack in an earlier cycle.
@@ -199,22 +251,22 @@ func TestHistoryTrimsPlainTrailingSpacesOnlyWhenSafe(t *testing.T) {
 	terminal.Write([]byte("\r\n\r\n"))
 	checkInvariants(t, terminal)
 
-	if got := len(terminal.histAt(0).cells); got != 5 {
+	if got := terminal.histAt(0).cellCount(); got != 5 {
 		t.Fatalf("plain space-padded line kept %d cells, want 5", got)
 	}
-	if got := len(terminal.histAt(1).cells); got != 5 {
+	if got := terminal.histAt(1).cellCount(); got != 5 {
 		t.Fatalf("background-colored trailing spaces kept %d cells, want 5", got)
 	}
-	if got := len(terminal.histAt(2).cells); got != 5 {
+	if got := terminal.histAt(2).cellCount(); got != 5 {
 		t.Fatalf("underlined trailing spaces kept %d cells, want 5", got)
 	}
-	if got := len(terminal.histAt(3).cells); got != 3 || len(terminal.histAt(3).marks) != 1 {
-		t.Fatalf("marked trailing space kept %d cells and %d marks, want 3 and 1", len(terminal.histAt(3).cells), len(terminal.histAt(3).marks))
+	if got := terminal.histAt(3).cellCount(); got != 3 || len(terminal.histAt(3).marks) != 1 {
+		t.Fatalf("marked trailing space kept %d cells and %d marks, want 3 and 1", terminal.histAt(3).cellCount(), len(terminal.histAt(3).marks))
 	}
-	if got := len(terminal.histAt(4).cells); got != 4 {
+	if got := terminal.histAt(4).cellCount(); got != 4 {
 		t.Fatalf("linked trailing spaces kept %d cells, want 4", got)
 	}
-	if got := len(terminal.histAt(5).cells); got != 40 || !terminal.histAt(5).wrapped {
+	if got := terminal.histAt(5).cellCount(); got != 40 || !terminal.histAt(5).wrapped {
 		t.Fatalf("soft-wrapped line kept %d cells (wrapped=%v), want 40 wrapped", got, terminal.histAt(5).wrapped)
 	}
 	terminal.Resize(80, 2)

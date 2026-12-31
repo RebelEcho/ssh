@@ -1,6 +1,8 @@
 package workbench
 
 import (
+	"strconv"
+
 	"github.com/vivaui/viva/base"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
@@ -41,23 +43,32 @@ const (
 	hostsListTopGap        = float32(8)
 )
 
-// hostSideRowKind says what one row of the group tree is: the all-hosts row or
-// a group. The tree is the page's navigator, so it lists the folders only; the
-// hosts a folder holds are drawn by the list beside it.
+// hostSideRowKind says what one row of the group tree is: the all-hosts row,
+// the filter row for the ungrouped hosts, or a group. The tree is the page's
+// navigator, so it lists the folders only; the hosts a folder holds are drawn by
+// the list beside it.
 type hostSideRowKind uint8
 
 const (
 	hostSideRowAll hostSideRowKind = iota
+	hostSideRowUngrouped
 	hostSideRowGroup
 )
 
 type hostSideRow struct {
-	Kind       hostSideRowKind
+	Kind hostSideRowKind
+	// GroupIndex is the row's group. For the ungrouped row it is the unnamed
+	// bucket, whose hosts the row narrows the list to: the bucket is a filter
+	// here, never a folder row.
 	GroupIndex int
 	Depth      uint8
 	// Branch says the group holds subgroups, so the tree offers the chevron
 	// that opens them. A group of hosts alone has nothing to open here.
 	Branch bool
+	// Count is how many hosts the row shows under the filters in force. Only
+	// the ungrouped filter row carries one: it stands for the hosts the list
+	// beside it draws, not for a folder's whole subtree.
+	Count int
 }
 
 // hostsToolbarHeight is the room the toolbar row keeps: its top margin, the
@@ -197,6 +208,7 @@ func (state *State) hostSideFns() *hostCatalogSide {
 	side.tree.Key = side.key
 	side.tree.CanDrop = side.canDrop
 	side.tree.Indent = hostSideIndent
+	side.tree.Glide = rowGlideMotion
 	side.disclosure = base.TreeDisclosure{Slot: hostSideDisclosureSlot}
 	side.tree.Disclosure = &side.disclosure
 	return side
@@ -210,15 +222,23 @@ func (state *State) hostSideEntry(i int) (hostSideRow, bool) {
 	return state.hostSideRows[i], true
 }
 
-// hostSideKey names a row by its place in the model: the all-hosts row is 0 and
-// a group is twice its index plus one, so rows keep their focus as groups open
-// and close above them and the key never shares 0.
+// hostSideKeyUngrouped is the key of the ungrouped hosts' filter row: a number
+// no group's key can take, since a group's is twice its index plus one.
+const hostSideKeyUngrouped = 1 << 30
+
+// hostSideKey names a row by its place in the model: the all-hosts row is 0,
+// an ungrouped row keeps hostSideKeyUngrouped and a group is twice its index
+// plus one, so rows keep their focus as groups open and close above them and no
+// row's key is another's.
 func (state *State) hostSideKey(i int) int {
 	row, ok := state.hostSideEntry(i)
 	if !ok {
 		return 0
 	}
-	if row.Kind == hostSideRowGroup {
+	switch row.Kind {
+	case hostSideRowUngrouped:
+		return hostSideKeyUngrouped
+	case hostSideRowGroup:
 		return 2*row.GroupIndex + 1
 	}
 	return 0
@@ -237,6 +257,9 @@ func (state *State) hostSideNode(i int) ui.TreeNode {
 			Selected: state.hostFilterOn && state.hostFilter == g.Name, Height: hostSideRowHeight,
 		}
 	}
+	if row.Kind == hostSideRowUngrouped {
+		return ui.TreeNode{Height: hostSideRowHeight, Selected: state.hostFilterOn && hostGroupIsBucket(state.hostFilter)}
+	}
 	return ui.TreeNode{Height: hostSideRowHeight, Selected: !state.hostFilterOn}
 }
 
@@ -247,6 +270,9 @@ func (state *State) hostSideLabel(i int) string {
 	}
 	if row.Kind == hostSideRowGroup {
 		return state.hostGroupLabel(state.hostGroups[row.GroupIndex])
+	}
+	if row.Kind == hostSideRowUngrouped {
+		return state.messages.HostFilterUngrouped
 	}
 	return state.messages.HostFilterAll
 }
@@ -270,9 +296,9 @@ func (state *State) hostSideDeclareRow(i int) {
 		countColor.Alpha *= 0.5
 	}
 	line := ui.Row().Fill().Height(hostSideRowHeight).Gap(6).Items(ui.Center)
-	if row.Kind == hostSideRowAll {
-		// The all-hosts row has no chevron or folder, so it keeps their gutter;
-		// its name lines up with the groups below it.
+	if row.Kind == hostSideRowAll || row.Kind == hostSideRowUngrouped {
+		// The two filter rows have no chevron or folder, so they keep their
+		// gutter; their names line up with the groups below them.
 		line = line.PadSides(0, 0, 0, 46)
 	} else if !row.Branch {
 		// A leaf keeps the chevron's column so its folder and name sit at the
@@ -283,7 +309,7 @@ func (state *State) hostSideDeclareRow(i int) {
 		if row.Kind == hostSideRowGroup {
 			g := state.hostGroups[row.GroupIndex]
 			label := g.Label
-			if g.Name == "" {
+			if hostGroupIsBucket(g.Name) {
 				label = state.messages.HostGroupDefault
 			}
 			folder := lucideIcons[iconFolderSolid]
@@ -295,57 +321,57 @@ func (state *State) hostSideDeclareRow(i int) {
 			ui.Text(g.Digits).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(countColor).Shrink(0)
 			return
 		}
+		if row.Kind == hostSideRowUngrouped {
+			ui.Text(state.messages.HostFilterUngrouped).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(textColor).Ellipsis().Shrink(1)
+			ui.Text(strconv.Itoa(row.Count)).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(countColor).Shrink(0)
+			return
+		}
 		ui.Text(state.messages.HostFilterAll).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(textColor).Ellipsis().Shrink(1)
 		ui.Text(state.hostTotalDigits).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(countColor).Shrink(0)
 	})
 }
 
 // rebuildHostSideRows lists the rows the group tree shows: the all-hosts row,
-// then the group hierarchy the list is showing, groups only. The tree is the
-// page's navigator, so it never repeats the hosts the list beside it draws:
-// choosing a group narrows that list to what the group holds. The search and
-// protocol filters narrow it as they narrow the list.
+// the ungrouped hosts' filter row, then the group hierarchy the list is showing,
+// groups only. The tree is the page's navigator, so it never repeats the hosts
+// the list beside it draws: choosing a group narrows that list to what the group
+// holds. The unnamed bucket is not a group, so the tree has no bucket folder row
+// and never repeats the ungrouped hosts; the filter row above the folders keeps
+// them one press away. The search and protocol filters narrow it as they narrow
+// the list.
 func (state *State) rebuildHostSideRows() {
-	rows := state.hostSideRows[:0]
-	rows = append(rows, hostSideRow{Kind: hostSideRowAll})
-	branches := state.hostSideBranches()
-	treeRows := state.appendHostTreeRows(nil, state.visible, &state.hostSearchGroups, false, false, "", state.hostSideExpanded, false, false)
-	for _, entry := range treeRows {
-		if entry.Kind != hostTreeGroup {
-			continue
-		}
-		rows = append(rows, hostSideRow{Kind: hostSideRowGroup, GroupIndex: entry.GroupIndex, Depth: entry.Depth, Branch: branches[entry.GroupIndex]})
+	state.buildHostSideRows(state.indexHostTree(state.visible, &state.hostSearchGroups))
+}
+
+func (state *State) buildHostSideRows(idx hostTreeIndex) {
+	rows := append(state.hostSideRows[:0], hostSideRow{Kind: hostSideRowAll})
+	root := idx.byName[""]
+	if count := len(idx.levels[root].hosts); count > 0 && root < len(state.hostGroups) {
+		rows = append(rows, hostSideRow{Kind: hostSideRowUngrouped, GroupIndex: root, Count: count})
 	}
+	var visit func(int)
+	visit = func(parent int) {
+		for _, i := range idx.levels[parent].children {
+			level := &idx.levels[i]
+			if !level.shown {
+				continue
+			}
+			g := state.hostGroups[i]
+			branch := false
+			for _, child := range level.children {
+				if idx.levels[child].shown {
+					branch = true
+					break
+				}
+			}
+			rows = append(rows, hostSideRow{Kind: hostSideRowGroup, GroupIndex: i, Depth: g.Depth, Branch: branch})
+			if branch && state.hostSideExpanded(g) {
+				visit(i)
+			}
+		}
+	}
+	visit(root)
 	state.hostSideRows = rows
-}
-
-// hostSideBranches says which groups hold subgroups under the filters in force:
-// only those show a chevron. The hierarchy is read once with every folder open,
-// so a folded folder keeps the chevron that opens it again, and a group of hosts
-// alone gets none.
-func (state *State) hostSideBranches() []bool {
-	branches := make([]bool, len(state.hostGroups))
-	open := func(hostGroup) bool { return true }
-	rows := state.appendHostTreeRows(nil, state.visible, &state.hostSearchGroups, false, false, "", open, false, false)
-	// The rows are depth first: a group row's subgroups are the rows that follow
-	// it before the next row at its depth or above.
-	var path []hostSideBranchDepth
-	for _, row := range rows {
-		for len(path) > 0 && path[len(path)-1].depth >= row.Depth {
-			path = path[:len(path)-1]
-		}
-		if len(path) > 0 {
-			branches[path[len(path)-1].group] = true
-		}
-		path = append(path, hostSideBranchDepth{depth: row.Depth, group: row.GroupIndex})
-	}
-	return branches
-}
-
-// hostSideBranchDepth is one open folder while hostSideBranches walks the rows.
-type hostSideBranchDepth struct {
-	depth uint8
-	group int
 }
 
 // hostSideExpanded says whether the tree shows a group's subgroups. The tree
@@ -361,7 +387,7 @@ func (state *State) toggleHostSideGroup(index int) {
 		return
 	}
 	name := state.hostGroups[index].Name
-	if name == "" { // the unnamed bucket has no subgroups to open
+	if hostGroupIsBucket(name) { // the unnamed bucket has no subgroups to open
 		return
 	}
 	if state.hostSide.folded == nil {
@@ -380,7 +406,7 @@ func (state *State) setHostSideFolds(expanded bool) {
 			state.hostSide.folded = make(map[string]bool)
 		}
 		for _, group := range state.hostGroups {
-			if group.Name != "" {
+			if !hostGroupIsBucket(group.Name) {
 				state.hostSide.folded[group.Name] = true
 			}
 		}
@@ -419,13 +445,14 @@ func (state *State) hostSideCanDrop(from, to int, where ui.TreeDrop) bool {
 }
 
 // hostSideChanges applies what the user did to the tree in this declaration:
-// choosing the all-hosts row clears the filter, choosing a group narrows the
-// list beside it to that group's contents, and a dragged group moves where it
-// was dropped. A group's chevron opens or closes its subgroups in the tree
-// alone, leaving the list beside it as it is.
+// choosing the all-hosts row clears the filter, choosing the ungrouped row or a
+// group narrows the list beside it to those hosts or that group's contents, and
+// a dragged group moves where it was dropped. Clicking a group's chevron or
+// double-clicking its row opens or closes its subgroups in the tree alone.
 func (state *State) hostSideChanges() {
 	side := &state.hostSide
-	if i, ok := side.tree.Toggled(); ok {
+	doubleClick := !treeClickOnce(ui.Canvas())
+	if i, ok := side.tree.Toggled(); ok && !doubleClick {
 		if row, found := state.hostSideEntry(i); found && row.Kind == hostSideRowGroup {
 			group := row.GroupIndex
 			ui.After(func() { state.toggleHostSideGroup(group) })
@@ -433,12 +460,21 @@ func (state *State) hostSideChanges() {
 	}
 	if i, ok := side.tree.Chosen(); ok {
 		if row, found := state.hostSideEntry(i); found {
-			switch row.Kind {
-			case hostSideRowAll:
+			switch {
+			case doubleClick:
+				if row.Branch {
+					group := row.GroupIndex
+					ui.After(func() { state.toggleHostSideGroup(group) })
+				}
+			case row.Kind == hostSideRowAll:
 				if state.hostFilterOn {
 					ui.After(func() { state.setHostFilter(false, "") })
 				}
-			case hostSideRowGroup:
+			case row.Kind == hostSideRowUngrouped:
+				if !state.hostFilterOn || !hostGroupIsBucket(state.hostFilter) {
+					ui.After(func() { state.setHostFilter(true, "") })
+				}
+			case row.Kind == hostSideRowGroup:
 				name := state.hostGroups[row.GroupIndex].Name
 				ui.After(func() { state.setHostFilter(true, name) })
 			}
@@ -505,7 +541,7 @@ func (state *State) declareHostsSide(layout hostsLayout) {
 	area := ui.Tree(&side.tree, len(state.hostSideRows), side.label, side.content).
 		Absolute().Left(layout.sideTree.X).Top(layout.sideTree.Y).
 		Width(layout.sideTree.Width).Height(layout.sideTree.Height).
-		Scrollbars().ScrollbarSize(hostListBarWidth)
+		SmoothWheel().Scrollbars().ScrollbarSize(hostListBarWidth)
 	side.area = area
 	side.scroll = area.ScrollState()
 	state.hostSideChanges()
@@ -572,7 +608,7 @@ func (state *State) hostSidePointer(event gfx.PointerEvent) (gfx.EventResult, bo
 	if !rowOK {
 		// A press on the tree's own ground starts a catalog at the top level;
 		// a menu's backdrop carries its own target and stays with it.
-		if event.Target.IsZero() {
+		if !event.OnSurface && event.Target.IsZero() {
 			if area := side.area.Rect(); pointInRect(event.X, event.Y, area) {
 				state.openHostBlankMenu(at)
 				return gfx.EventResult{Handled: true, Repaint: true}, true
@@ -580,12 +616,10 @@ func (state *State) hostSidePointer(event gfx.PointerEvent) (gfx.EventResult, bo
 		}
 		return gfx.EventResult{}, false
 	}
-	switch row.Kind {
-	case hostSideRowGroup:
-		state.openHostGroupActions(state.hostGroups[row.GroupIndex].Name, at)
-	case hostSideRowAll:
+	if row.Kind != hostSideRowGroup {
 		return gfx.EventResult{}, false
 	}
+	state.openHostGroupActions(state.hostGroups[row.GroupIndex].Name, at)
 	return gfx.EventResult{Handled: true, Repaint: true}, true
 }
 
@@ -596,8 +630,11 @@ func (state *State) hostDragGhostSource() (string, gfx.Point, bool) {
 	if side.visible && side.tree.Dragging() {
 		if row, at, ok := side.tree.DragSource(); ok {
 			if entry, found := state.hostSideEntry(row); found {
-				if entry.Kind == hostSideRowGroup {
+				switch entry.Kind {
+				case hostSideRowGroup:
 					return state.hostGroupChipLabel(state.hostGroups[entry.GroupIndex]), at, true
+				case hostSideRowUngrouped:
+					return state.messages.HostFilterUngrouped, at, true
 				}
 				return state.messages.HostFilterAll, at, true
 			}

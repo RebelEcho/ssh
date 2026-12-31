@@ -354,7 +354,7 @@ func (t *terminal) idleProbeReady(now time.Duration) bool {
 // still printing before it reads input.
 func (t *terminal) idleNestedShellPrompt(now time.Duration) bool {
 	if t.injection.holding() || t.injection.subshell.pending ||
-		t.login.running || t.login.line != "" || t.screen.KeyboardFlags() != 0 {
+		t.initializing() || t.screen.KeyboardFlags() != 0 {
 		return false
 	}
 	if now < t.lastShellOutput || now-t.lastShellOutput < aiPromptQuiet {
@@ -372,7 +372,10 @@ func (t *terminal) idleNestedShellPrompt(now time.Duration) bool {
 // the shell-prompt shape, and a running command leaves the cursor on its own
 // output, so neither receives the probe.
 func (t *terminal) idleShellPrompt() bool {
-	before, full, ok := t.screen.LiveCursorRow()
+	return emptyShellPrompt(t.screen.LiveCursorRow())
+}
+
+func emptyShellPrompt(before, full string, ok bool) bool {
 	if !ok {
 		return false
 	}
@@ -451,7 +454,7 @@ func (state *State) runIdleKeepAlive(session *Session, now time.Duration) {
 	// transfer itself writes straight to the shell and does not refresh
 	// idleLastInput, so the probe must stand aside for it. transferBusy covers
 	// an offered ZMODEM transfer before the user has accepted it.
-	if t.transferHoldsInput || session.transferBusy() {
+	if t.expect != nil || t.transferHoldsInput || session.transferBusy() {
 		t.idleLastInput = now
 		return
 	}
@@ -482,19 +485,15 @@ func (state *State) runIdleKeepAlive(session *Session, now time.Duration) {
 // test drives Wake itself.
 //
 // A pending wake that is no later than the wanted one is kept: when it fires,
-// Wake runs this function again with the interval in effect then, so the chain
-// continues on the window thread.
+// it clears its own handle before running Wake so an early trigger still
+// replaces it and continues the chain on the window thread.
 func (state *State) armIdleKeepAlive(session *Session, wait, now time.Duration) {
 	if session == nil || session.term == nil {
 		return
 	}
 	t := session.term
 	if wait <= 0 {
-		if t.idleStop != nil {
-			t.idleStop()
-			t.idleStop = nil
-		}
-		t.idleTimerAt = 0
+		t.stopIdleKeepAlive()
 		return
 	}
 	due := now + wait
@@ -504,27 +503,54 @@ func (state *State) armIdleKeepAlive(session *Session, wait, now time.Duration) 
 	if t.idleStop != nil && t.idleTimerAt > now && t.idleTimerAt <= due {
 		return
 	}
-	if t.idleStop != nil {
-		t.idleStop()
-		t.idleStop = nil
-	}
-	t.idleStop = state.scheduleWake(wait)
-	if t.idleStop == nil {
-		t.idleTimerAt = 0
+	t.stopIdleKeepAlive()
+	if state.options.PostAfter == nil || state.callbacksClosed.Load() {
 		return
 	}
+	gen := t.idleGen
 	t.idleTimerAt = due
+	fired := false
+	stop := state.options.PostAfter(wait, func() {
+		if state.callbacksClosed.Load() || t.idleGen != gen {
+			return
+		}
+		// Mark this one-shot wake as spent before running Wake so an early
+		// trigger (now < t.idleTimerAt) still replaces it instead of letting
+		// the background chain stop.
+		fired = true
+		t.idleStop = nil
+		t.idleTimerAt = 0
+		state.Wake()
+		if state.options.Invalidate != nil {
+			state.options.Invalidate()
+		}
+	})
+	if stop == nil {
+		if t.idleGen == gen && !fired {
+			t.idleTimerAt = 0
+		}
+		return
+	}
+	// If PostAfter invoked the callback synchronously, it already cleared or
+	// replaced this generation; keep the follow-up wake instead of overwriting.
+	if t.idleGen == gen && !fired {
+		t.idleStop = stop
+	}
 }
 
 // stopIdleKeepAlive drops the wake scheduled for a shell that is gone. Its only
 // job is to wake the window for a probe, and a closed shell has none to run.
 func (t *terminal) stopIdleKeepAlive() {
-	if t == nil || t.idleStop == nil {
+	if t == nil {
 		return
 	}
-	t.idleStop()
+	t.idleGen++
+	stop := t.idleStop
 	t.idleStop = nil
 	t.idleTimerAt = 0
+	if stop != nil {
+		stop()
+	}
 }
 
 // requestIdleKeepAliveFrames asks for the frame in which each connected

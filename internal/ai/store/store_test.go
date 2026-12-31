@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -152,7 +153,7 @@ func TestProvidersModelsSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := s.Providers()
-	if err != nil || len(got) != 1 || got[0] != p {
+	if err != nil || len(got) != 1 || !sameProviderRecord(got[0], p) {
 		t.Fatalf("%v %v", got, err)
 	}
 	if err := s.SaveProvider(Provider{ID: "bad", Kind: "nope"}); !errors.Is(err, ErrInvalid) {
@@ -520,6 +521,76 @@ func TestSearchEscaping(t *testing.T) {
 	check("zzz-no-match")
 }
 
+func TestConversationsUnicodeSearch(t *testing.T) {
+	s, _ := openTemp(t)
+	mk := func(title string, updated int64, texts ...string) int64 {
+		c, err := s.CreateConversation(title, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range texts {
+			if _, err := s.AppendMessage(c.ID, StoredMessage{Role: "user", Text: text}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.Executor().Exec(`UPDATE conversations SET updated=? WHERE id=?`, updated, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		return c.ID
+	}
+
+	// Older than 50 newer rows, matching in title, message, or both (deduplicated).
+	inTitle := mk("Проверка ASCII Ё", 10)
+	inMessage := mk("older body", 20, "note: Проверка ASCII Ё", "second Проверка Ё match")
+	inBoth := mk("Проверка ASCII Ё tie-low", 30, "Проверка ASCII Ё body")
+	tieHigh := mk("Проверка ASCII Ё tie-high", 30)
+	literal := mk(`100%_done \path`, 40, `body 100%_done \path`)
+	nonLiteral := mk("100abdone path", 45, "100abdone path")
+	_ = nonLiteral
+
+	for i := 0; i < 55; i++ {
+		mk(fmt.Sprintf("recent-%02d", i), int64(100+i), "unrelated newer message")
+	}
+
+	checkOrder := func(q string, limit int, want ...int64) {
+		t.Helper()
+		got, err := s.Conversations(q, limit)
+		if err != nil {
+			t.Fatalf("%q (limit %d): %v", q, limit, err)
+		}
+		if len(got) != len(want) {
+			ids := make([]int64, len(got))
+			for i, c := range got {
+				ids[i] = c.ID
+			}
+			t.Fatalf("%q (limit %d): got %v, want %v", q, limit, ids, want)
+		}
+		for i, id := range want {
+			if got[i].ID != id {
+				t.Fatalf("%q (limit %d): pos %d got %d, want %d", q, limit, i, got[i].ID, id)
+			}
+		}
+	}
+
+	// Case-insensitive Cyrillic, Yo, and ASCII across older-than-50 title and body,
+	// deduplicated and ordered by updated DESC, id DESC.
+	for _, q := range []string{"Проверка", "проверка", "Ё", "ё", "ASCII", "ascii"} {
+		checkOrder(q, 50, tieHigh, inBoth, inMessage, inTitle)
+	}
+	// Limit applies after filtering.
+	checkOrder("проверка", 2, tieHigh, inBoth)
+	// Literal SQL LIKE wildcards and backslash stay literal.
+	for _, q := range []string{"100%", "%_d", `\path`} {
+		checkOrder(q, 50, literal)
+	}
+	// Cancelled context fails promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.ConversationsContext(ctx, "проверка", 50); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled search: got %v, want context.Canceled", err)
+	}
+}
+
 func TestReopenPersists(t *testing.T) {
 	s, path := openTemp(t)
 	s.SaveProvider(Provider{ID: "p", Kind: KindAnthropic, HasKey: true, Enabled: true})
@@ -598,7 +669,7 @@ func TestCorruptUntouched(t *testing.T) {
 	cases := map[string][]byte{
 		"garbage":   bytes.Repeat([]byte("not a database "), 100),
 		"short":     []byte("hello"),
-		"truncated": append([]byte(sqliteMagic), make([]byte, 30)...),
+		"truncated": append([]byte("SQLite format 3\x00"), make([]byte, 30)...),
 	}
 	for name, data := range cases {
 		path := filepath.Join(dir, name)
@@ -865,7 +936,7 @@ func TestModelReasoningPersistenceAndRetention(t *testing.T) {
 		Levels:  []string{"low", "high"},
 		Default: "high",
 	}
-	if err := s.SetModelReasoning("p1", "o3-mini", updatedCfg, false); err != nil {
+	if err := s.SetModelReasoning("p1", "o3-mini", updatedCfg, "", false); err != nil {
 		t.Fatal(err)
 	}
 	models, _ = s.Models()
@@ -878,7 +949,7 @@ func TestModelReasoningPersistenceAndRetention(t *testing.T) {
 	}
 
 	// Test SetModelReasoning disabled
-	if err := s.SetModelReasoning("p1", "o3-mini", nil, true); err != nil {
+	if err := s.SetModelReasoning("p1", "o3-mini", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
 	models, _ = s.Models()
@@ -891,7 +962,7 @@ func TestModelReasoningPersistenceAndRetention(t *testing.T) {
 	}
 
 	// Re-enable with custom config
-	_ = s.SetModelReasoning("p1", "o3-mini", updatedCfg, false)
+	_ = s.SetModelReasoning("p1", "o3-mini", updatedCfg, "", false)
 
 	// Test retention: SaveModels without reasoning config should keep existing reasoning config
 	if err := s.SaveModels("p1", []Model{{ProviderID: "p1", Name: "o3-mini", Enabled: true}}); err != nil {
@@ -931,4 +1002,58 @@ func TestAuditForHostsMatchesWholeIDsNewestFirst(t *testing.T) {
 	if entries, err := s.AuditForHosts(nil, 10); err != nil || len(entries) != 0 {
 		t.Fatalf("no hosts must mean no entries: %+v, %v", entries, err)
 	}
+}
+
+func TestModelAutoReasoningDefaultOverride(t *testing.T) {
+	s, _ := openTemp(t)
+	p := Provider{ID: "p1", Name: "Provider", Kind: "openai", BaseURL: "https://api.openai.com", Enabled: true}
+	if err := s.SaveProvider(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveModels("p1", []Model{{ProviderID: "p1", Name: "o3-mini", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetModelReasoning("p1", "o3-mini", nil, "high", false); err != nil {
+		t.Fatal(err)
+	}
+	models, err := s.Models()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 || models[0].Reasoning != nil || models[0].ReasoningDefaultOverride != "high" {
+		t.Fatalf("auto default override not stored: %+v", models)
+	}
+	// A catalog refresh without reasoning fields keeps the auto default override.
+	if err := s.SaveModels("p1", []Model{{ProviderID: "p1", Name: "o3-mini", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	models, _ = s.Models()
+	if len(models) != 1 || models[0].ReasoningDefaultOverride != "high" {
+		t.Fatalf("auto default override lost on refresh: %+v", models)
+	}
+	// A manual configuration carries its own default and clears the auto one.
+	cfg := &ReasoningConfig{Levels: []string{"low", "high"}, Default: "low"}
+	if err := s.SetModelReasoning("p1", "o3-mini", cfg, "", false); err != nil {
+		t.Fatal(err)
+	}
+	models, _ = s.Models()
+	if len(models) != 1 || models[0].Reasoning == nil || models[0].Reasoning.Default != "low" || models[0].ReasoningDefaultOverride != "" {
+		t.Fatalf("manual reasoning did not clear auto default: %+v", models)
+	}
+}
+
+// sameProviderRecord compares two provider records; the Headers slice keeps
+// Provider from comparing with ==.
+func sameProviderRecord(a, b Provider) bool {
+	aH, bH := a.Headers, b.Headers
+	a.Headers, b.Headers = nil, nil
+	same := a.ID == b.ID && a.Name == b.Name && a.Kind == b.Kind && a.BaseURL == b.BaseURL &&
+		a.ModelsURL == b.ModelsURL && a.ProxyURL == b.ProxyURL && a.CLIPath == b.CLIPath &&
+		a.AuthStyle == b.AuthStyle && a.APIFormat == b.APIFormat &&
+		a.HasKey == b.HasKey && a.HasProxyPassword == b.HasProxyPassword && a.Enabled == b.Enabled &&
+		a.ModelsRefreshedAt.Equal(b.ModelsRefreshedAt) && a.ModelsInvalidated == b.ModelsInvalidated
+	if !same {
+		return false
+	}
+	return slices.Equal(aH, bH)
 }

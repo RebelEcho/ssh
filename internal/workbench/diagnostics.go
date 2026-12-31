@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,8 +141,12 @@ func (state *State) diagnosticReport() string {
 	report.Section("Settings")
 	report.Fact("language", orDefault(saved.Language, "automatic"))
 	report.Fact("theme", orDefault(saved.Theme, "system"))
-	report.Fact("terminal", fmt.Sprintf("%s %s %dpx %q scheme=%s/%s padding=%s scrollback=%d",
-		saved.TerminalOption, saved.TerminalFontFace, saved.TerminalFontSize, saved.TerminalFontFamily, saved.TerminalSchemeDark, saved.TerminalSchemeLight, saved.TerminalPadding, saved.TerminalScrollback))
+	scrollback := strconv.Itoa(saved.TerminalScrollback)
+	if saved.ScrollbackUnlimited {
+		scrollback = "unlimited"
+	}
+	report.Fact("terminal", fmt.Sprintf("%s %s %dpx %q scheme=%s/%s padding=%s scrollback=%s",
+		saved.TerminalOption, saved.TerminalFontFace, saved.TerminalFontSize, saved.TerminalFontFamily, saved.TerminalSchemeDark, saved.TerminalSchemeLight, saved.TerminalPadding, scrollback))
 	report.Fact("clipboard", saved.TerminalClipboard)
 	report.Fact("connection", fmt.Sprintf("timeout=%ds keepalive=%ds reconnect=%s restore=%s share=%s",
 		saved.ConnectionTimeoutSeconds, saved.ConnectionKeepAliveSeconds, saved.ConnectionReconnect, saved.RestoreConnect, saved.ShareConnections))
@@ -150,6 +155,7 @@ func (state *State) diagnosticReport() string {
 	report.Fact("ssh debug log", saved.ConnectionDebugLog)
 	report.Fact("files", fmt.Sprintf("parallel=%d keep-times=%q follow=%q", saved.SFTPParallel, saved.SFTPKeepTimes, saved.SFTPFollow))
 	report.Fact("automatic update check", !updatesDisabled && saved.UpdateCheck != "off")
+	report.Fact("automatic update download", !updatesDisabled && saved.UpdateAutoDownload)
 	if saved.OutboundProxy != nil {
 		report.Fact("outbound proxy", saved.OutboundProxy.Kind)
 	}
@@ -265,7 +271,7 @@ func (state *State) openExportDiagnostics() {
 		Title:            m.DiagnosticsSaveTitle,
 		SuggestedName:    "motty-diagnostics-" + state.options.WallNow().Format("20060102-1504") + ".txt",
 		DefaultExtension: "txt",
-		Filters:          []app.FileFilter{{Name: "Text", Pattern: "*.txt"}},
+		Filters:          []app.FileFilter{{Name: state.noteText("Text", "文本", "Текст"), Pattern: "*.txt"}},
 	}, data, func(name string, err error) {
 		if err != nil {
 			state.showFileSaveFailure(m.DiagnosticsSaveTitle, err)

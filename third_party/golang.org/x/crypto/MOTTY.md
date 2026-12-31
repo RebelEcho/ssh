@@ -77,6 +77,17 @@ signs with SHA-512 (notably Bitwarden's) made the client declare
 against a scripted server that checks the declared algorithm against the
 signature format.
 
+`ssh/agent/client.go`, `ssh/client_auth.go`: an `SSH_AGENT_FAILURE` reply to
+a signing request (such as rejecting a hardware security key prompt) skips only
+that key and continues offering the remaining keys in order, as OpenSSH does
+(Motty issue #4695). The agent returns a typed `signFailureError` that keeps
+the `"agent: failed to sign challenge"` message and exposes
+`SignFailure() bool`, so transport errors, unexpected agent message types,
+cancellations, and untyped errors with matching text still stop authentication.
+When no later key succeeds, the first signing refusal error is returned.
+`ssh/agent/client_sign_error_test.go`, `ssh/client_auth_agent_fail_test.go`,
+and `internal/sshconn/auth_agent_fail_test.go` cover these paths.
+
 `ssh/mux.go`, `ssh/messages.go`, `ssh/handshake.go`, `ssh/transport.go`: an
 `SSH_MSG_UNIMPLEMENTED` (RFC 4253 section 11.4) after authentication no longer
 ends the connection. Restricted bastion hosts answer a global request they do
@@ -90,15 +101,28 @@ Any other `SSH_MSG_UNIMPLEMENTED` is ignored; a malformed one still fails.
 `ssh/mux_unimplemented_test.go` covers it, including an end-to-end connection
 with strict key exchange.
 
+`ssh/client.go`, `ssh/mux.go`, `ssh/channel.go`: `Client.OpenChannelContext`
+opens a channel whose wait for the peer can be canceled and whose local I/O ends
+with `Abort`, without an answer from the peer. The local ID of a channel the peer
+has not answered stays reserved, so at most 16 of them can wait on one
+connection. `Client.ChannelsInUse` counts the channels that are open and not
+given up, and tells when the next one ends, so that a connection can be closed
+once its last transfer is done. `AbortableChannel.Heard` tells when data last
+moved on any channel of the connection, so that a request queued behind it is not
+taken for one the peer ignores. `ssh/mux_contextual_test.go` covers the
+bookkeeping; the tests of `internal/sftpclient` cover silent peers.
+
 ## Removal
 
 Drop this directory and the `replace` line in `go.mod` once `x/crypto` releases
 the upstreamable changes (handling the partial success flag on the key query,
 decrypting the full set of OpenSSH private-key ciphers, handling
 `SSH_MSG_UNIMPLEMENTED` after authentication, preferring `rsa-sha2-512`, and
-retrying a signature returned in another algorithm). The AES-CBC cipher
-additions and the `ssh-dss` host-key implementation are Motty's own, not an
-upstream patch: keep them until `x/crypto` implements `aes192-cbc` and
-`aes256-cbc` itself and DSA host keys are no longer needed. The ML-DSA build can
+retrying a signature returned in another algorithm, and continuing past a
+per-key `SSH_AGENT_FAILURE` signing refusal). The AES-CBC cipher
+additions, the `ssh-dss` host-key implementation and the cancelable channels are
+Motty's own, not an upstream patch: keep them until `x/crypto` implements
+`aes192-cbc` and `aes256-cbc` itself, DSA host keys are no longer needed, and a
+channel can be given up without its peer. The ML-DSA build can
 return to upstream once Motty builds with Go 1.27. Nothing else in this tree
 differs from v0.60.0.

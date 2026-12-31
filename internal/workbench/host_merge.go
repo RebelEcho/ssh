@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -85,6 +86,17 @@ func (state *State) foldMergedHosts(saved savedState, merges []hostMerge) (saved
 		}
 	}
 
+	// Resolve the snapshot independently so a synced pane edit still
+	// invalidates directories when the template is restored.
+	saved.WorkspaceDirectories = maps.Clone(saved.WorkspaceDirectories)
+	for id, dirs := range saved.WorkspaceDirectories {
+		dirs.HostIDs = slices.Clone(dirs.HostIDs)
+		for position, hostID := range dirs.HostIDs {
+			dirs.HostIDs[position] = state.resolveMerged(hostID)
+		}
+		saved.WorkspaceDirectories[id] = dirs
+	}
+
 	for dropped, kept := range state.merged {
 		if state.agentHosts[dropped] {
 			delete(state.agentHosts, dropped)
@@ -102,7 +114,16 @@ func (state *State) foldMergedHosts(saved savedState, merges []hostMerge) (saved
 		}
 		for index := range state.sessions {
 			if session := &state.sessions[index]; session.HostID == merge.dropped.ID && merge.dropped.ID != 0 {
-				session.HostID, session.host = kept.ID, kept
+				host := kept
+				// A login the tab was asked for stays with it, as its
+				// secrets do (moveMergedSecrets).
+				if session.host.askedUser && session.host.PromptUsername == kept.PromptUsername && state.storedLogin(kept) == "" {
+					host = hostWithAskedUser(kept, session.host.User)
+				}
+				session.HostID, session.host = kept.ID, host
+				if session.conn == nil {
+					session.Address = state.sessionAddress(host)
+				}
 			}
 		}
 	}
@@ -112,7 +133,10 @@ func (state *State) foldMergedHosts(saved savedState, merges []hostMerge) (saved
 // moveMergedSecrets carries passwords, VNC system accounts and one-time codes
 // to the surviving host without replacing its own secrets. VNC merges fail if
 // their accounts cannot be carried over. Other protocols keep merging while
-// the vault is unavailable, as they did before.
+// the vault is unavailable, as they did before. The passwords of the logins
+// the SSH username prompt was answered with (askedUserPasswordPart) move as well
+// while the surviving host still names no login, and are removed from the
+// dropped host either way, so none is left behind.
 func (state *State) moveMergedSecrets(merges []hostMerge) error {
 	hasVNC := false
 	for _, merge := range merges {
@@ -127,18 +151,27 @@ func (state *State) moveMergedSecrets(merges []hostMerge) error {
 		}
 		return nil
 	}
-	var changes []vault.Change
-	var names []string
-	if hasVNC {
-		var err error
-		names, err = state.secrets.vault.Names()
-		if err != nil {
-			return err
-		}
+	var changes, dropped []vault.Change
+	names, err := state.secrets.vault.Names()
+	if err != nil && hasVNC {
+		return err
 	}
 	for _, merge := range merges {
 		kept := state.resolveMerged(merge.dropped.CatalogID)
-		parts := []string{hostPasswordPart, hostOTPPart, hostLoginPasswordPart}
+		parts := []string{hostPasswordPart, hostOTPPart, hostLoginPasswordPart, hostPasswordClaimPart}
+		survivor, ok := state.hostByCatalogID(kept)
+		if !ok {
+			survivor = merge.kept
+		}
+		for _, name := range names {
+			if !strings.HasPrefix(name, hostSecretName(merge.dropped.CatalogID, hostPasswordPart+":")) {
+				continue
+			}
+			if state.storedLogin(survivor) == "" {
+				parts = append(parts, strings.TrimPrefix(name, hostSecretName(merge.dropped.CatalogID, "")))
+			}
+			dropped = append(dropped, vault.Change{Name: name, Delete: true})
+		}
 		if merge.dropped.Protocol == protocolVNC {
 			prefix := hostSecretName(merge.dropped.CatalogID, "vnc-system-password:")
 			for _, name := range names {
@@ -162,9 +195,16 @@ func (state *State) moveMergedSecrets(merges []hostMerge) error {
 		}
 	}
 	if len(changes) > 0 {
-		if _, err := state.secrets.vault.ApplyMissingWithCommit(changes, func(int) error { return nil }); err != nil && hasVNC {
-			return err
+		if _, err := state.secrets.vault.ApplyMissingWithCommit(changes, func(int) error { return nil }); err != nil {
+			if hasVNC {
+				return err
+			}
+			// What could not be carried over stays where it was.
+			return nil
 		}
+	}
+	if len(dropped) > 0 {
+		_ = state.secrets.vault.Apply(dropped)
 	}
 	return nil
 }

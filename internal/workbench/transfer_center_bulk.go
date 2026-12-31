@@ -33,7 +33,7 @@ type transferHost struct {
 
 func newTransferHost(server, address string) *transferHost {
 	id := transferConnectionIDs.Add(1)
-	return &transferHost{unknown: id, label: fmt.Sprintf("%s · %s · #%d", server, address, id)}
+	return &transferHost{unknown: id, label: fmt.Sprintf("%s (%s) #%d", server, address, id)}
 }
 
 func transferHostFor(session *Session) *transferHost {
@@ -44,9 +44,9 @@ func transferHostFor(session *Session) *transferHost {
 	if session.Address == "" {
 		return newTransferHost(server, session.Address)
 	}
-	label := server + " · " + session.Address
+	label := server + " (" + session.Address + ")"
 	if session.host.CatalogID != "" {
-		label += " · " + session.host.CatalogID
+		label += " #" + session.host.CatalogID
 	}
 	return &transferHost{catalog: session.host.CatalogID, address: session.Address, label: label}
 }
@@ -120,18 +120,60 @@ func (state *State) openTransferCenterForQueued() {
 	center.open, center.compact, center.scroll = true, true, 0
 }
 
+// detachedOriginForView returns the detached dual-pane SFTP window owning
+// source, or nil when the view belongs to the main window (side panel,
+// terminal, or a currently docked dual-pane workspace).
+func detachedOriginForView(source *sftpView) *sftpWindow {
+	if source == nil {
+		return nil
+	}
+	return detachedOriginForWindow(source.detached)
+}
+
+func detachedOriginForWindow(w *sftpWindow) *sftpWindow {
+	if w == nil || w.closed || !w.detached {
+		return nil
+	}
+	return w
+}
+
+// notifyTransferQueued routes newly queued transfers to the originating window.
+// Transfers started from a detached dual-pane files window are recorded in the
+// main window's transfer center silently (never waking its popup) and shown in
+// the detached window's bottom transfer dock instead.
+func (state *State) notifyTransferQueued(source *sftpView) {
+	state.notifyTransferQueuedFrom(detachedOriginForView(source))
+}
+
+func (state *State) notifyTransferQueuedFrom(origin *sftpWindow) {
+	if w := detachedOriginForWindow(origin); w != nil {
+		if w.transferDock.collapsed {
+			w.transferDock.collapsed = false
+			if w.owner != nil {
+				w.owner.save()
+			}
+		}
+		w.invalidate()
+		return
+	}
+	state.transfers.host = nil
+	state.openTransferCenterForQueued()
+}
+
 func (state *State) showTransferConflict(view *sftpView) {
 	center := &state.transfers
 	center.details.dismiss()
 	state.applyPendingTransferConflicts(view, 0)
 	if state.pruneTransferConflict(view) {
 		view.invalidateDetached()
+		state.invalidateTransferDocks()
 		return
 	}
 	view.conflictPrompt = state.captureViewTransferBatch(view, sftpclient.ExistingReplace)
 	if len(view.conflictPrompt.targets) > 0 {
 		view.conflictPrompt.pending = state.captureViewBatchPending(view, view.conflictPrompt.targets)
 		view.invalidateDetached()
+		state.invalidateTransferDocks()
 	}
 }
 
@@ -346,12 +388,21 @@ func (state *State) updateTransferSearch() {
 func (state *State) captureViewTransferBatch(view *sftpView, policy sftpclient.ExistingPolicy) transferBatch {
 	center := &state.transfers
 	batch := transferBatch{policy: policy, filter: transferFilterAll, view: view}
+	var upload uploadBatchRef
 	for index := range center.entries {
 		entry := &center.entries[index]
 		if entry.owner != view {
 			continue
 		}
 		if transferRetryEligible(entry, policy != sftpclient.ExistingFail) {
+			// A Save As decision applies to just that file. Only conflicts
+			// from the same upload batch can share an automatic prompt.
+			ref := view.uploadBatches[entry.snapshot.ID]
+			if len(batch.targets) == 0 {
+				upload = ref
+			} else if upload.worker != view.worker || ref != upload {
+				continue
+			}
 			batch.targets = append(batch.targets, transferTarget{
 				entry.id, entry.owner, entry.owner.worker, entry.snapshot.ID,
 				entry.snapshot.QueueOrder, entry.snapshot.QueuedAt,
@@ -371,9 +422,13 @@ func (state *State) captureViewTransferBatch(view *sftpView, policy sftpclient.E
 func (state *State) captureTransferBatch(policy sftpclient.ExistingPolicy) transferBatch {
 	center := &state.transfers
 	batch := transferBatch{policy: policy, host: center.host, filter: center.filter}
+	removed := 0
 	for index := range center.entries {
 		entry := &center.entries[index]
 		if center.shows(entry) && transferRetryEligible(entry, policy != sftpclient.ExistingFail) {
+			if entry.snapshot.Conflict == sftpclient.DestinationRemoved {
+				removed++
+			}
 			batch.targets = append(batch.targets, transferTarget{
 				entry.id, entry.owner, entry.owner.worker, entry.snapshot.ID,
 				entry.snapshot.QueueOrder, entry.snapshot.QueuedAt,
@@ -384,6 +439,11 @@ func (state *State) captureTransferBatch(policy sftpclient.ExistingPolicy) trans
 	batch.action = m.Replace
 	if policy == sftpclient.ExistingResume {
 		batch.action = m.Resume
+	} else if policy == sftpclient.ExistingReplace && removed > 0 {
+		batch.action = m.ReplaceOrRecreate
+		if removed == len(batch.targets) {
+			batch.action = m.Recreate
+		}
 	}
 	batch.title = fmt.Sprintf(m.ConfirmBatchFmt, batch.action, len(batch.targets))
 	batch.description = fmt.Sprintf(m.BatchScopeFmt, center.scopeLabel)
@@ -499,5 +559,5 @@ func (state *State) clickTransferBulk(id gfx.ID) bool {
 }
 
 func transferSnapshotConflict(snapshot sftpclient.TransferSnapshot) bool {
-	return snapshot.State == sftpclient.TransferFailed && strings.Contains(snapshot.Error, sftpclient.ErrDestinationExists.Error())
+	return snapshot.State == sftpclient.TransferFailed && snapshot.Conflict != sftpclient.NoConflict
 }

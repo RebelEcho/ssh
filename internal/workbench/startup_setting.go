@@ -97,9 +97,9 @@ func (state *State) startupHostsSettingVisible() bool {
 // that opens the menu of what a launch connects, and the reuse switch.
 func (state *State) paintStartupSettings(page *settingsPage) {
 	m := state.messages
-	page.toggleRow(m.SettingsStartupEnable, m.SettingsStartupEnableDescription, state.startupEnabled, hitSettingsStartupEnable)
+	page.toggleRow(m.SettingsStartupEnable, "", state.startupEnabled, hitSettingsStartupEnable)
 	state.declareStartupPicker(page)
-	page.toggleRow(m.SettingsStartupReuse, m.SettingsStartupReuseDescription, state.startupReuse, hitSettingsStartupReuse)
+	page.toggleRow(m.SettingsStartupReuse, "", state.startupReuse, hitSettingsStartupReuse)
 }
 
 // declareStartupPicker declares the launch select: its trigger in the row, and the menu of
@@ -116,10 +116,14 @@ func (state *State) declareStartupPicker(page *settingsPage) {
 	}
 	controlWidth := max(min(float32(300), max(float32(190), page.width*0.40)), 0)
 	controlWidth = min(controlWidth, max(page.width-60, 0))
-	page.lineWith(m.SettingsStartupRow, m.SettingsStartupDescription, controlWidth, func() {
+	page.lineWith(m.SettingsStartupRow, "", controlWidth, func() {
 		summary := state.startupSummary()
-		trigger := ui.Button(summary).Outline().Icon(lucideIcons[iconChevronDown]).Width(controlWidth).
-			HitWith(hitSettingsStartupHosts, m.SettingsStartupRow, gfx.HitOptions{Role: gfx.RoleCombobox, Value: summary, Expanded: picker.open})
+		trigger := ui.Button(summary).Outline().Width(controlWidth).Height(metrics.ControlHeight).
+			HitWith(hitSettingsStartupHosts, m.SettingsStartupRow, gfx.HitOptions{Role: gfx.RoleCombobox, Value: summary, Expanded: picker.open}).
+			Children(func() {
+				ui.Text(summary).Weight(gfx.WeightMedium).Ellipsis().Grow(1)
+				ui.Icon(lucideIcons[iconChevronDown]).Shrink(0)
+			})
 		if !picker.open {
 			return
 		}

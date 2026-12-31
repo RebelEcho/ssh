@@ -90,6 +90,9 @@ type HostKeyInfo struct {
 	Known []string
 	// File is the known-hosts file that holds (or will hold) the entry.
 	File string
+	// AutoTrusted says accept-new saved this first connection's key without
+	// asking. The connection continues and the key is now in File.
+	AutoTrusted bool
 }
 
 // Endpoint identifies one SSH account.
@@ -288,9 +291,13 @@ type KeepAliveConfig struct {
 	// Timeout bounds each probe response. It must be positive when Interval is.
 	Timeout  time.Duration
 	CountMax *int
-	// UseTCP avoids SSH global requests on gateways that accept interactive
-	// traffic only. Non-TCP streams retain the request-based probe as a fallback.
+	// UseTCP avoids SSH global requests on gateways that do not answer them,
+	// such as bastions that accept only an interactive shell or file
+	// transfers. Non-TCP streams retain the request-based probe as a fallback.
 	UseTCP bool
+	// SendIgnore supplements TCP probes on file-only connections with idle
+	// SSH traffic for intermediaries that expire streams without payload.
+	SendIgnore bool
 }
 
 // Config describes one connection attempt.
@@ -310,6 +317,17 @@ type Config struct {
 	// ephemeral endpoint has no stable identity to compare against. It is set
 	// only by the .xsh open path (see ADR 0041) and never for a saved host.
 	TrustTunnelHostKey bool
+	// AcceptNewHostKeys saves the key of a server never seen before without
+	// asking, as OpenSSH's StrictHostKeyChecking accept-new does. A key that
+	// differs from the one on file still asks. EndpointAcceptNewHostKeys says
+	// the same for each jump, keyed like EndpointKeepAlive.
+	AcceptNewHostKeys         bool
+	EndpointAcceptNewHostKeys map[Endpoint]bool
+	// OpenSSHKnownHosts are the known_hosts files OpenSSH reads, the user's
+	// and the system's. They are only read: accept-new does not trust a host
+	// OpenSSH knows by another key, and a host Motty has no key for offers
+	// the types on file there first, as OpenSSH would.
+	OpenSSHKnownHosts []string
 	// IdentityFiles lists private keys to try. Nil means ~/.ssh/id_ed25519,
 	// id_ecdsa, and id_rsa when they exist; an empty slice disables defaults.
 	IdentityFiles []string
@@ -363,12 +381,15 @@ type Config struct {
 	KeepAlive         KeepAliveConfig
 	EndpointKeepAlive map[Endpoint]KeepAliveConfig
 	// InteractiveOnly keeps the connection to the interactive session alone:
-	// the client asks for the pty and the shell, and for nothing else. A
+	// by default the client asks only for the pty and the shell. A
 	// gateway that permits only an interactive login ends the whole connection
 	// on a command session, a shell integration probe or a locale request, so
 	// none of those may be sent to one. The cost is that the host's system and
 	// default shell stay unknown, and that directories cannot be followed.
 	InteractiveOnly bool
+	// InteractiveSFTP opts an interactive-only host into the SFTP subsystem
+	// on this transport. It never permits command-backed file protocols.
+	InteractiveSFTP bool
 	// DeviceConsole says the interactive session is a network device's command
 	// line rather than a shell: one command line at a time, a prompt when it
 	// returns, no shell syntax and no exit status. The shell is reported as
@@ -435,6 +456,7 @@ type Conn struct {
 
 	mu      sync.Mutex
 	status  Status
+	timings []connectTiming
 	pending *prompt
 	client  *ssh.Client
 	// proxyJumpClient is the innermost authenticated jump, retained so a
@@ -546,14 +568,15 @@ type Conn struct {
 	// transfers so bulk uploads do not share the interactive shell's TCP send
 	// buffer. fileFallback latches after one failed dial/auth so later file
 	// operations reuse the primary connection without repeatedly timing out.
-	fileMu       sync.Mutex
-	fileEntry    *fileTransport
-	fileFallback bool
-	fileClosed   bool
-	fileStop     chan struct{}
-	fileStopOnce sync.Once
-	fileAuth     fileAuthSnapshot
-	hasShell     atomic.Bool
+	fileMu        sync.Mutex
+	fileEntry     *fileTransport
+	fileFallback  bool
+	fileClosed    bool
+	fileStop      chan struct{}
+	fileStopOnce  sync.Once
+	fileAuth      fileAuthSnapshot
+	hasShell      atomic.Bool
+	shellInputGen atomic.Uint64
 }
 
 // finish closes the done channel once, whichever of the goroutine ending and
@@ -1027,7 +1050,12 @@ func (conn *Conn) run() {
 	conn.mu.Unlock()
 	if client != nil {
 		// Connected: hold the connection until it ends or Close is called.
-		stop := context.AfterFunc(conn.ctx, func() { client.Close() })
+		stop := context.AfterFunc(conn.ctx, func() {
+			// As during the handshake, a channel's Close can itself wait
+			// on a stalled jump. Interrupt the outer socket first.
+			conn.closeRoute()
+			client.Close()
+		})
 		keepAlive := conn.startKeepAlive(client)
 		waitErr := client.Wait()
 		stop()
@@ -1123,7 +1151,9 @@ func (conn *Conn) connect() error {
 			return fmt.Errorf("connect to %s through %s: %w", target.address(), previousEndpoint.address(), err)
 		}
 	} else if conn.config.TargetDialContext != nil {
+		timing := conn.startTiming(target, ConnectTransport)
 		socket, err = conn.config.TargetDialContext(conn.ctx, target)
+		conn.finishTiming(timing, err != nil || socket == nil)
 		if err != nil {
 			if socket != nil {
 				_ = socket.Close()
@@ -1153,7 +1183,7 @@ func (conn *Conn) connect() error {
 	// until the answer arrives, so a guess that is about to be checked is not
 	// published at all.
 	guess := classifyBanner(serverVersion)
-	ask := !conn.config.interactiveOnly() && !conn.config.ProbesRefused && !conn.config.NoProbes && standardImplementation(serverVersion) &&
+	ask := !conn.config.interactiveOnly() && !conn.config.ProbesRefused && !conn.config.NoProbes && StandardImplementation(serverVersion) &&
 		(guess == SystemUnknown || guess == SystemUbuntu || guess == SystemDebian)
 	conn.update(func(status *Status) {
 		status.Phase = PhaseConnected
@@ -1199,10 +1229,16 @@ func tcpDialer(timeout time.Duration) net.Dialer {
 func (conn *Conn) dialTCP(endpoint Endpoint) (net.Conn, error) {
 	address := endpoint.address()
 	if conn.config.Proxy.Uses(address) {
-		return conn.config.Proxy.DialAs(conn.ctx, conn.config.DialTimeout, address, endpoint.User)
+		index := conn.startTiming(endpoint, ConnectTransport)
+		socket, err := conn.config.Proxy.DialAs(conn.ctx, conn.config.DialTimeout, address, endpoint.User)
+		conn.finishTiming(index, err != nil)
+		return socket, err
 	}
 	dialer := tcpDialer(conn.config.DialTimeout)
-	return dialer.DialContext(conn.ctx, "tcp", address)
+	ctx, finish := conn.dialTrace(conn.ctx, endpoint)
+	socket, err := dialer.DialContext(ctx, "tcp", address)
+	finish(err)
+	return socket, err
 }
 
 func (conn *Conn) dialEndpoint(endpoint Endpoint, role EndpointRole, known *hostKeys) (*ssh.Client, error) {
@@ -1217,7 +1253,9 @@ func (conn *Conn) dialEndpoint(endpoint Endpoint, role EndpointRole, known *host
 
 // dialHop opens the connection to next from the hop before it: a direct-tcpip
 // channel, or the relay the configuration names for next.
-func (conn *Conn) dialHop(previous *ssh.Client, previousEndpoint, next Endpoint) (net.Conn, error) {
+func (conn *Conn) dialHop(previous *ssh.Client, previousEndpoint, next Endpoint) (socket net.Conn, err error) {
+	index := conn.startTiming(next, ConnectTransport)
+	defer func() { conn.finishTiming(index, err != nil) }()
 	if relay, ok := conn.config.Relays[next]; ok {
 		return conn.dialRelay(previous, previousEndpoint, relay, next)
 	}
@@ -1260,7 +1298,9 @@ func (conn *Conn) beginEndpoint(endpoint Endpoint, role EndpointRole) {
 	conn.notify()
 }
 
-func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys) (*ssh.Client, string, error) {
+func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys) (result *ssh.Client, version string, resultErr error) {
+	timing := conn.startTiming(endpoint, ConnectPreparation)
+	defer func() { conn.finishTiming(timing, resultErr != nil) }()
 	keepAlive := conn.keepAliveFor(endpoint)
 	target := (Endpoint{Host: conn.config.Host, Port: conn.config.Port, User: conn.config.User}).normalized()
 	// Restricted gateways can end the transport on a global keepalive request;
@@ -1276,7 +1316,11 @@ func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys)
 	// off: a link change still asks Verify, and a busy transfer is evidence the
 	// transport is up whether or not the user asked for probes.
 	var monitored *aliveSocket
-	if !tcpKeepAlive {
+	var idle *idleFileSocket
+	if tcpKeepAlive && keepAlive.SendIgnore {
+		idle = &idleFileSocket{Conn: socket, started: time.Now()}
+		socket = idle
+	} else if !tcpKeepAlive {
 		monitored = &aliveSocket{Conn: socket, received: make(chan struct{}, 1)}
 		socket = monitored
 		if endpoint.normalized() == target {
@@ -1329,7 +1373,7 @@ func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys)
 		User:   endpoint.User,
 		Auth:   auth,
 		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-			if err := conn.verifyHostKey(known, hostname, remote, key); err != nil {
+			if err := conn.verifyHostKey(known, hostname, remote, key, conn.acceptNewHostKeyFor(endpoint)); err != nil {
 				return err
 			}
 			capture.recordHostKey(key)
@@ -1339,8 +1383,12 @@ func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys)
 			conn.update(func(status *Status) { status.Banner = message })
 			return nil
 		},
-		HostKeyAlgorithms: hostKeyAlgorithms(known.algorithms(address), wanted.HostKeys),
+		HostKeyAlgorithms: hostKeyAlgorithms(conn.knownAlgorithms(known, address, endpoint), wanted.HostKeys),
 		ClientVersion:     "SSH-2.0-Motty",
+		AuthenticationStarted: func() {
+			conn.finishTiming(timing, false)
+			timing = conn.startTiming(endpoint, ConnectAuthentication)
+		},
 	}
 
 	chooses := authentication.RequirePublicKey || interactive != nil || capture != nil
@@ -1372,6 +1420,8 @@ func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys)
 	stop := context.AfterFunc(conn.ctx, func() { conn.abandonHandshake(handshakeSocket) })
 	defer stop()
 
+	conn.finishTiming(timing, false)
+	timing = conn.startTiming(endpoint, ConnectKeyExchange)
 	sshConn, channels, requests, err := ssh.NewClientConn(socket, address, clientConfig)
 	// A bound that expired just as the "none" request went out has already
 	// closed the route, even if the server then let "none" in: the client
@@ -1397,7 +1447,9 @@ func (conn *Conn) handshake(endpoint Endpoint, socket net.Conn, known *hostKeys)
 		conn.update(func(status *Status) { status.Negotiated = negotiated })
 	}
 	client := ssh.NewClient(sshConn, channels, requests)
-	if monitored != nil && keepAlive.Interval > 0 && keepAlive.CountMax != nil {
+	if idle != nil {
+		conn.startIdleIgnore(client, idle, keepAlive.Interval)
+	} else if monitored != nil && keepAlive.Interval > 0 && keepAlive.CountMax != nil {
 		conn.startCountKeepAlive(client, monitored, keepAlive)
 	}
 	return client, string(sshConn.ServerVersion()), nil
@@ -1418,6 +1470,12 @@ func (conn *Conn) authentication(endpoint Endpoint) Authentication {
 // explain turns a handshake error into one of the package errors when it is
 // one, so callers can branch on errors.Is.
 func (conn *Conn) explain(err error) error {
+	// A negotiation error includes the peer's algorithm names. Do not
+	// interpret their contents as an authentication failure.
+	var negotiation *ssh.AlgorithmNegotiationError
+	if errors.As(err, &negotiation) {
+		return err
+	}
 	conn.mu.Lock()
 	status := conn.status
 	conn.mu.Unlock()

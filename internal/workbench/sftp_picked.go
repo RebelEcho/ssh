@@ -111,9 +111,13 @@ func (state *State) queuePickedPageUploads(view *sftpView, files []app.FileRef, 
 		return
 	}
 	if len(files) == 0 {
-		view.status = state.messages.SFTPUploadCanceled
+		view.status = sftpStatus{text: state.messages.SFTPUploadCanceled}
 		return
 	}
+	state.queuePickedPageUploadsNow(view, files)
+}
+
+func (state *State) queuePickedPageUploadsNow(view *sftpView, files []app.FileRef) {
 	var firstError string
 	var batch []uint64
 	for _, file := range files {
@@ -147,10 +151,9 @@ func (state *State) queuePickedSFTPUpload(view *sftpView, file app.FileRef) uint
 		view.errorText = state.messages.SFTPUnavailable
 		return 0
 	}
-	view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, file.Name())
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPQueuedFmt, file.Name())}
 	view.errorText = ""
-	state.transfers.host = nil
-	state.openTransferCenterForQueued()
+	state.notifyTransferQueued(view)
 	state.refreshSFTPTransfers(view)
 	return id
 }
@@ -239,10 +242,9 @@ func (state *State) queuePickedSFTPFolderDownload(view *sftpView, entry sftpclie
 		view.errorText = state.messages.SFTPUnavailable
 		return
 	}
-	view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, view.displayFilename(entry.Name))
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPQueuedFmt, view.displayFilename(entry.Name))}
 	view.errorText = ""
-	state.transfers.host = nil
-	state.openTransferCenterForQueued()
+	state.notifyTransferQueued(view)
 	state.refreshSFTPTransfers(view)
 }
 
@@ -259,10 +261,9 @@ func (state *State) queuePickedSFTPDownload(view *sftpView, entry sftpclient.Ent
 		view.errorText = state.messages.SFTPUnavailable
 		return
 	}
-	view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, view.displayFilename(entry.Name))
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPQueuedFmt, view.displayFilename(entry.Name))}
 	view.errorText = ""
-	state.transfers.host = nil
-	state.openTransferCenterForQueued()
+	state.notifyTransferQueued(view)
 	state.refreshSFTPTransfers(view)
 }
 
@@ -303,9 +304,13 @@ func (state *State) queuePickedPageUploadTree(view *sftpView, files []app.FileRe
 		return
 	}
 	if len(files) == 0 {
-		view.status = state.messages.SFTPUploadCanceled
+		view.status = sftpStatus{text: state.messages.SFTPUploadCanceled}
 		return
 	}
+	state.queuePickedPageUploadTreeNow(view, files)
+}
+
+func (state *State) queuePickedPageUploadTreeNow(view *sftpView, files []app.FileRef) {
 	var firstError string
 	var batch []uint64
 	for _, file := range files {
@@ -349,9 +354,8 @@ func (state *State) queuePickedPageUploadTree(view *sftpView, files []app.FileRe
 		batch = append(batch, id)
 	}
 	if len(batch) > 0 {
-		view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, files[0].Name())
-		state.transfers.host = nil
-		state.openTransferCenterForQueued()
+		view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPQueuedFmt, files[0].Name())}
+		state.notifyTransferQueued(view)
 		state.refreshSFTPTransfers(view)
 	}
 	view.recordUploadBatch(batch)

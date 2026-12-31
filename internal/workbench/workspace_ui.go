@@ -7,6 +7,7 @@ import (
 	"motty/internal/sshconn"
 	layoutcore "motty/internal/workspace"
 	"time"
+	"weak"
 )
 
 const (
@@ -37,13 +38,19 @@ func (state *State) visibleWorkspacePixelBounds(size gfx.Size) gfx.Rect {
 }
 
 func (state *State) toolbarDockContentBounds(size gfx.Size, includeTerminal bool) gfx.Rect {
-	bounds := state.toolbarDockFrame(size, includeTerminal)
+	return toolbarLayout{State: state}.contentBounds(size, includeTerminal)
+}
+
+func (layout toolbarLayout) contentBounds(size gfx.Size, includeTerminal bool) gfx.Rect {
+	state := layout.State
+	bounds := layout.frame(size, includeTerminal)
 	if includeTerminal {
 		// The session manager and the multiplexer panel stand on the edges their
 		// users docked them to, nearer those edges than everything else docked
 		// there; the commands bar takes its room from what they leave.
-		bounds = state.windowDockPlan(size).content
-		sidebar := state.commandsSidebarExtent(size)
+		frameWidth := bounds.Width
+		bounds = state.windowDockPlanIn(bounds).content
+		sidebar := state.commandsSidebarExtent(frameWidth, bounds.Width)
 		if state.commands.sidebarLeft {
 			bounds.X += sidebar
 		}
@@ -55,12 +62,16 @@ func (state *State) toolbarDockContentBounds(size gfx.Size, includeTerminal bool
 // toolbarDockFrame is the content area the docks leave: the room the terminals
 // and the panels docked beside them share.
 func (state *State) toolbarDockFrame(size gfx.Size, includeTerminal bool) gfx.Rect {
-	bounds := state.fullWorkspacePixelBounds(size)
-	left := state.toolbarDockSideReserveFor(true, includeTerminal)
-	right := state.toolbarDockSideReserveFor(false, includeTerminal)
+	return toolbarLayout{State: state}.frame(size, includeTerminal)
+}
+
+func (layout toolbarLayout) frame(size gfx.Size, includeTerminal bool) gfx.Rect {
+	bounds := layout.fullWorkspacePixelBounds(size)
+	left := layout.sideReserve(true, includeTerminal)
+	right := layout.sideReserve(false, includeTerminal)
 	bounds.X += left
 	bounds.Width = max(bounds.Width-left-right, 0)
-	bounds.Height = max(bounds.Height-state.toolbarDockBottomReserve(includeTerminal), 0)
+	bounds.Height = max(bounds.Height-layout.bottomReserve(includeTerminal), 0)
 	return bounds
 }
 
@@ -71,7 +82,7 @@ func (state *State) fullWorkspacePixelBounds(size gfx.Size) gfx.Rect {
 	// workspace root accounts for it; every derived panel then sits above it.
 	// The side form is subtracted from the terminals' own column in
 	// toolbarDockContentBounds, so the panels beside it keep their full height.
-	if reserve := state.commandsDrawerHeight(); reserve > 0 {
+	if reserve := state.commandsDrawerHeight() + state.composerHeight(size) + state.commands.pins.reserve; reserve > 0 {
 		bounds.Height = max(0, bounds.Height-reserve)
 	}
 	return bounds
@@ -90,7 +101,11 @@ func (state *State) workspacePixelBounds(size gfx.Size) gfx.Rect {
 }
 
 func (state *State) workspacePixelBoundsFor(workspaceID layoutcore.WorkspaceID, size gfx.Size) gfx.Rect {
-	bounds := state.workspaceBoundsAboveLogs(workspaceID, size)
+	return state.workspacePixelBoundsIn(workspaceID, state.workspaceDockPlan(workspaceID, size).content)
+}
+
+func (state *State) workspacePixelBoundsIn(workspaceID layoutcore.WorkspaceID, content gfx.Rect) gfx.Rect {
+	bounds := state.workspaceBoundsAboveLogsIn(workspaceID, content)
 	if view := state.workspaceRemoteLogs(workspaceID); view != nil {
 		bounds.Height -= view.extent(bounds.Height)
 	}
@@ -101,9 +116,10 @@ func (state *State) workspacePixelBoundsFor(workspaceID layoutcore.WorkspaceID, 
 }
 
 func (state *State) workspaceBoundsAboveLogs(workspaceID layoutcore.WorkspaceID, size gfx.Size) gfx.Rect {
-	// Each docked panel takes its room from the edge it is docked to; the panes
-	// keep what the plan leaves.
-	bounds := state.workspaceDockPlan(workspaceID, size).content
+	return state.workspaceBoundsAboveLogsIn(workspaceID, state.workspaceDockPlan(workspaceID, size).content)
+}
+
+func (state *State) workspaceBoundsAboveLogsIn(workspaceID layoutcore.WorkspaceID, bounds gfx.Rect) gfx.Rect {
 	if state.workspaceManaged(workspaceID) {
 		reserve := workspaceHeaderHeight
 		if state.workspaceTabbed(workspaceID) && !state.deck.PaneMaximized(workspaceID) {
@@ -208,6 +224,9 @@ func (state *State) declareWorkspacePanes() {
 					return
 				}
 				state.declareSessionPane(session, bounds)
+				if pane.Active && !state.workspaceSinglePaneView(state.deck.ActiveWorkspace()) {
+					ui.Row().Absolute().Left(0).Right(0).Top(0).Height(activePaneRule).Background(state.pal.accent)
+				}
 			})
 		}
 		state.declarePaneSplitters(frame)
@@ -219,15 +238,9 @@ func (state *State) declareWorkspacePanes() {
 // is the ground a press switches panes with.
 func (state *State) declareEmptyPane(frame, bounds gfx.Rect, index int, active bool) {
 	if len(state.panes) > 1 {
-		// The bar is pane chrome like a terminal's: an opaque surface with its
-		// own line, so a background picture stays behind the terminals instead
-		// of showing through the empty pane's header.
+		// Use the same focus treatment as a connected terminal pane.
 		pal := state.pal
-		barBackground, barBorder := pal.workspace, pal.line
-		if state.workspaceManaged(state.deck.ActiveWorkspace()) && active {
-			barBackground = barBackground.Mix(pal.accent, .045)
-			barBorder = state.activePaneRimColor()
-		}
+		barBackground, barBorder, rule := state.splitPaneHeader(active)
 		titleColor := pal.muted
 		if active {
 			titleColor = pal.text
@@ -240,7 +253,7 @@ func (state *State) declareEmptyPane(frame, bounds gfx.Rect, index int, active b
 				state.declarePaneMaximizeButton(state.panes[index].ID)
 				state.declareEmptyPaneBarClose(state.panes[index].ID)
 			})
-			ui.Row().FillWidth().Height(1).Self(ui.End).Background(barBorder)
+			ui.Row().FillWidth().Height(rule).Self(ui.End).Background(barBorder)
 		})
 		bounds.Y += infoBarHeight
 		bounds.Height = max(0, bounds.Height-infoBarHeight)
@@ -249,7 +262,7 @@ func (state *State) declareEmptyPane(frame, bounds gfx.Rect, index int, active b
 		HitWith(hitPaneActivateList.At(index), state.messages.LabelNewTab, gfx.HitOptions{Role: gfx.RoleButton, SkipFocus: true})
 	if !active {
 		label := state.messages.LabelNewTab
-		pane.Background(state.pal.workspace).Children(func() {
+		pane.Background(state.wallpaperSurface(state.pal.workspace)).Children(func() {
 			ui.Text(label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(state.pal.muted).LineHeight(22).
 				Width(ui.Canvas().TextWidthWeight(label, metrics.FontSizeM, gfx.WeightMedium)+8).
 				MaxWidth(max(bounds.Width-24, 0)).Self(ui.Start).MarginSides(42, 12, 0, 12)
@@ -304,91 +317,20 @@ func (state *State) paintWorkspacePanes(canvas *gfx.Canvas, size gfx.Size) {
 		state.paintSessionPaneDetails(canvas, session, bounds)
 		canvas.Unclip()
 	}
-	if !state.workspaceSinglePaneView(state.deck.ActiveWorkspace()) {
-		state.paintActivePaneGlow(canvas, frame, size)
-	}
 	state.paintTerminalDrop(canvas)
 }
 
-// windowCornerRadius is the radius the window's own content area is clipped to
-// at its bottom corners; a pane that touches one has to follow it.
-const windowCornerRadius = float32(10)
+const activePaneRule = float32(2)
 
-// The two arcs that carry the rim round a window corner, as one-pixel strokes
-// whose centerline runs half a pixel inside the pane's edge. Built once: the rim
-// is painted every frame and must not allocate.
-var rimCornerRight, rimCornerLeft = func() (right, left gfx.Path) {
-	const r, k = windowCornerRadius, 0.5522847
-	const c = r - 0.5 // radius of the centerline
-	// Right corner, box r x r with the circle's center at its top-left.
-	right = gfx.NewPath(r, r, gfx.MoveTo(c, 0), gfx.CubicTo(c, c*k, c*k, c, 0, c))
-	// Left corner, box r x r with the circle's center at its top-right.
-	left = gfx.NewPath(r, r, gfx.MoveTo(r, c), gfx.CubicTo(r-c*k, c, r-c, c*k, r-c, 0))
-	return right, left
-}()
-
-// activePaneRimColor is the rim as one opaque color: the accent a third of the
-// way into the terminal's background. Translucent, the same line came out
-// different on every side, because each side lies over something else (the
-// window bar, an info bar, a divider).
-func (state *State) activePaneRimColor() gfx.Color {
-	const amount = 0.34
+// The active split's header carries the emphasis, clear of the splitter and
+// the window's native corners. The rule overlays the header without resizing
+// the pane when focus moves.
+func (state *State) splitPaneHeader(active bool) (background, border gfx.Color, rule float32) {
 	pal := state.pal
-	mix := func(from, to float32) float32 { return from + (to-from)*amount }
-	return gfx.Color{
-		Red: mix(pal.terminal.Red, pal.accent.Red), Green: mix(pal.terminal.Green, pal.accent.Green),
-		Blue: mix(pal.terminal.Blue, pal.accent.Blue), Alpha: 1,
+	if active {
+		return state.wallpaperSurface(pal.workspace.Mix(pal.accent, .16)), pal.accent, activePaneRule
 	}
-}
-
-// paintActivePaneGlow rims the active pane of a split workspace with a faint
-// accent line, drawn over the terminals so it shows at their edges. A lone pane
-// has nothing to be told apart from and gets none. The pane is snapped to whole
-// pixels so all four sides are the same line, and where it meets one of the
-// window's rounded bottom corners the rim turns with the window instead of
-// ending short of it.
-func (state *State) paintActivePaneGlow(canvas *gfx.Canvas, frame gfx.Rect, window gfx.Size) {
-	if len(state.panes) < 2 {
-		return
-	}
-	for index := range state.panes {
-		if !state.panes[index].Active {
-			continue
-		}
-		const width, epsilon, overlap = float32(1), float32(0.5), float32(0.5)
-		bounds := snapRect(pixelBounds(frame, state.panes[index].Bounds))
-		line := state.activePaneRimColor()
-		right, bottom := bounds.X+bounds.Width, bounds.Y+bounds.Height
-		atBottom := bounds.Y+bounds.Height >= window.Height-epsilon
-		var leftInset, rightInset float32
-		if atBottom && bounds.X <= epsilon {
-			leftInset = windowCornerRadius
-		}
-		if atBottom && right >= window.Width-epsilon {
-			rightInset = windowCornerRadius
-		}
-		// Straight edges. Where an arc takes over, a straight edge runs half a
-		// pixel into it: the line is opaque, so the overlap shows nothing, and it
-		// hides the feathered end of the arc.
-		canvas.Fill(gfx.Rect{X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: width}, line)
-		canvas.Fill(gfx.Rect{X: bounds.X + leftInset - overlap, Y: bottom - width, Width: max(bounds.Width-leftInset-rightInset+2*overlap, 0), Height: width}, line)
-		sideHeight := func(inset float32) float32 {
-			if inset == 0 {
-				return bounds.Height - 2*width // from the top edge to the bottom edge
-			}
-			return bounds.Height - width - inset + overlap // from the top edge to the arc
-		}
-		canvas.Fill(gfx.Rect{X: bounds.X, Y: bounds.Y + width, Width: width, Height: max(sideHeight(leftInset), 0)}, line)
-		canvas.Fill(gfx.Rect{X: right - width, Y: bounds.Y + width, Width: width, Height: max(sideHeight(rightInset), 0)}, line)
-		style := gfx.PathStyle{Stroke: line, StrokeWidth: width}
-		if rightInset > 0 {
-			canvas.DrawPath(rimCornerRight, gfx.Rect{X: right - rightInset, Y: bottom - rightInset, Width: rightInset, Height: rightInset}, style)
-		}
-		if leftInset > 0 {
-			canvas.DrawPath(rimCornerLeft, gfx.Rect{X: bounds.X, Y: bottom - leftInset, Width: leftInset, Height: leftInset}, style)
-		}
-		return
-	}
+	return state.wallpaperSurface(pal.workspace), pal.line, 1
 }
 
 // snapRect rounds every edge of r to a whole logical pixel.
@@ -426,19 +368,14 @@ const (
 	contextPanelNone contextPanelMode = iota
 	contextPanelEmpty
 	contextPanelList
-	contextPanelEditor
 )
 
 // contextPanelView picks the view the panel shows for a session.
 func contextPanelView(session *Session) contextPanelMode {
-	switch {
-	case session == nil || session.files == nil:
+	if session == nil || session.files == nil {
 		return contextPanelEmpty
-	case session.files.editPath != "":
-		return contextPanelEditor
-	default:
-		return contextPanelList
 	}
+	return contextPanelList
 }
 
 // declareContextPanel declares the docked files panel in the workbench page.
@@ -454,12 +391,15 @@ func (state *State) declareContextPanel() {
 	size := state.viewport
 	workspace := state.deck.ActiveWorkspace()
 	context, ok := state.deck.Context(workspace)
-	if !ok || !context.Open || state.sidePanelDetached(sidePanelFiles) || state.monitorDrawer(size) || context.Kind != layoutcore.ContextSFTP {
+	if !ok || !context.Open || state.sidePanelDetached(sidePanelFiles) || context.Kind != layoutcore.ContextSFTP {
 		return
 	}
 	session := state.contextSession()
 	plan := state.workspaceDockPlan(workspace, size)
 	if !plan.docked(sidePanelFiles) {
+		if activeDrawer, hasDrawer := state.activeWorkspaceDrawerPanel(size); !hasDrawer || activeDrawer != sidePanelFiles {
+			return
+		}
 		// A narrow window shows the panel as a drawer over the workspace. The
 		// page declares its chrome, its body and the panel between them, so the
 		// panel paints after the surface and inside its focus and layer.
@@ -518,8 +458,7 @@ func (state *State) declareContextPanelBody(rect gfx.Rect, origin gfx.Point, ses
 	state.contextRect = rect
 	state.contextPanelMode = mode
 	chrome := &state.chrome
-	chrome.sftpPanel = sftpPanelScratch{bounds: rect}
-	chrome.sftpEditor = sftpEditorScratch{}
+	chrome.sftpPanel = sftpPanelScratch{bounds: rect, buttons: chrome.sftpPanel.buttons[:0]}
 	chrome.sftpEmpty = sftpEmptyScratch{bounds: rect}
 	switch mode {
 	case contextPanelList:
@@ -528,11 +467,11 @@ func (state *State) declareContextPanelBody(rect gfx.Rect, origin gfx.Point, ses
 			folder.pathEditing = false
 			folder.resetPathInput()
 		}
-		chrome.sftpPanel.view, chrome.sftpPanel.session = view, session
-	case contextPanelEditor:
-		chrome.sftpEditor.view = session.files
+		chrome.sftpPanel.view, chrome.sftpPanel.sessionID = weak.Make(view), session.ID
 	default:
-		chrome.sftpEmpty.session = session
+		if session != nil {
+			chrome.sftpEmpty.title = session.Title
+		}
 	}
 	ui.Part(contextPanelPart)
 	panel := ui.Column().Absolute().
@@ -545,11 +484,9 @@ func (state *State) declareContextPanelBody(rect gfx.Rect, origin gfx.Point, ses
 	panel.Children(func() {
 		switch mode {
 		case contextPanelList:
-			state.declareSFTPPanel()
-		case contextPanelEditor:
-			state.declareSFTPEditor()
+			state.declareSFTPPanel(session)
 		default:
-			state.declareEmptyContextSFTP()
+			state.declareEmptyContextSFTP(session)
 		}
 	})
 }
@@ -607,8 +544,6 @@ func (state *State) paintContextPanelBody(canvas *gfx.Canvas) {
 	switch state.contextPanelMode {
 	case contextPanelList:
 		state.paintSFTPPanelDetails(canvas)
-	case contextPanelEditor:
-		state.paintSFTPEditorDetails(canvas)
 	case contextPanelEmpty:
 		state.paintEmptyContextPanelDetails(canvas)
 	}
@@ -650,25 +585,24 @@ func (state *State) paintEmptyContextPanelDetails(canvas *gfx.Canvas) {
 		headerBounds := s.header.Rect()
 		canvas.Fill(gfx.Rect{X: headerBounds.X, Y: headerBounds.Y + headerBounds.Height - 1, Width: headerBounds.Width, Height: 1}, pal.line)
 	}
-	if s.session != nil && s.sessionTitle.Valid() {
+	if s.sessionTitle.Valid() {
 		titleBounds := s.sessionTitle.Rect()
-		canvas.Label(elide(canvas, s.session.Title, metrics.FontSizeS, gfx.WeightRegular, titleBounds.Width), titleBounds, gfx.TextStyle{Size: metrics.FontSizeS, Color: pal.muted})
+		canvas.Label(elide(canvas, s.title, metrics.FontSizeS, gfx.WeightRegular, titleBounds.Width), titleBounds, gfx.TextStyle{Size: metrics.FontSizeS, Color: pal.muted})
 	}
 }
 
 // declareEmptyContextSFTP declares the panel's chrome and the one action it
 // offers while there is no list yet.
-func (state *State) declareEmptyContextSFTP() {
+func (state *State) declareEmptyContextSFTP(session *Session) {
 	s := &state.chrome.sftpEmpty
-	session := s.session
 	pal, messages := state.pal, state.messages
 	bounds := s.bounds
 	s.canConnect = session != nil && (session.isLocal() || session.canBrowseFiles() && session.conn != nil && session.phase == sshconn.PhaseConnected)
 	// The message sits a little above the middle of the panel.
 	middle := bounds.Height * 0.38
-	buttonWidth := min(max(bounds.Width-2*sftpPad, 0), 160)
+	buttonMinWidth := min(max(bounds.Width-2*sftpPad, 0), 160)
 
-	ui.Stack().Fill().Background(pal.workspace).Children(func() {
+	ui.Stack().Fill().Background(state.filesPanelGround()).Children(func() {
 		if !state.sidePanelDetached(sidePanelFiles) {
 			ui.Column().Fill().PadX(sftpPad).Children(func() {
 				s.header = ui.Row().FillWidth().Height(infoBarHeight).Shrink(0).MarginSides(0, -sftpPad, 0, -sftpPad).PadX(sftpPad).Background(pal.workspace).Gap(8).Items(ui.Center)
@@ -685,7 +619,7 @@ func (state *State) declareEmptyContextSFTP() {
 		ui.Column().Fill().PadSides(0, sftpPad, 0, sftpPad).Children(func() {
 			if s.canConnect {
 				ui.Text(messages.SFTPFiles).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(pal.text).LineHeight(22).TextCenter().MarginSides(middle-32, 0, 10, 0)
-				s.openButton = ui.Button(messages.SFTPOpen).Hit(hitSFTPOpen, messages.SFTPOpen).Size(buttonWidth, 34).Self(ui.Center)
+				s.openButton = ui.Button(messages.SFTPOpen).Hit(hitSFTPOpen, messages.SFTPOpen).MinWidth(buttonMinWidth).Height(34).Self(ui.Center)
 			} else {
 				ui.Text(messages.SFTPUnavailable).FontSize(metrics.FontSizeM).Color(pal.muted).LineHeight(24).TextCenter().MarginSides(middle-12, 0, 0, 0)
 			}
@@ -1006,10 +940,15 @@ func (state *State) canSplitActivePane(axis layoutcore.Axis) bool {
 }
 
 func (state *State) activePaneSplitBounds(axis layoutcore.Axis) (gfx.Rect, bool) {
+	id := state.deck.ActiveWorkspace()
+	return state.paneSplitBounds(id, state.deck.ActivePane(id), axis)
+}
+
+// A maximized strip can name a different pane from the one in front.
+// Check the requested pane at its restored size before changing focus.
+func (state *State) paneSplitBounds(workspaceID layoutcore.WorkspaceID, activePane layoutcore.PaneID, axis layoutcore.Axis) (gfx.Rect, bool) {
 	state.refreshWorkspaceViews()
-	workspaceID := state.deck.ActiveWorkspace()
-	activePane := state.deck.ActivePane(workspaceID)
-	if workspaceID == 0 || activePane == 0 || len(state.panes) >= state.workspacePanes() {
+	if workspaceID == 0 || workspaceID != state.deck.ActiveWorkspace() || activePane == 0 || len(state.panes) >= state.workspacePanes() {
 		return gfx.Rect{}, false
 	}
 	var active Pane
@@ -1158,7 +1097,8 @@ func (state *State) paneForSession(sessionID uint32) (Pane, bool) {
 // paneWindowBounds is where a session's pane sits in the window at size. It is
 // false for a session not in the active workspace, or whose pane the deck cannot
 // place.
-func (state *State) paneWindowBounds(sessionID uint32, size gfx.Size) (gfx.Rect, bool) {
+func (layout toolbarLayout) paneWindowBounds(sessionID uint32, size gfx.Size) (gfx.Rect, bool) {
+	state := layout.State
 	workspaceID, paneID, ok := state.deck.PaneForSession(layoutcore.SessionID(sessionID))
 	if !ok || workspaceID != state.deck.ActiveWorkspace() ||
 		!state.paneVisible(workspaceID, paneID) {
@@ -1168,7 +1108,9 @@ func (state *State) paneWindowBounds(sessionID uint32, size gfx.Size) (gfx.Rect,
 	if !ok {
 		return gfx.Rect{}, false
 	}
-	return pixelBounds(state.workspacePixelBoundsFor(workspaceID, size), fraction), true
+	room := layout.contentBounds(size, true)
+	content := state.workspaceDockPlanIn(workspaceID, size, room).content
+	return pixelBounds(state.workspacePixelBoundsIn(workspaceID, content), fraction), true
 }
 
 func (state *State) paneFractionBounds(workspaceID layoutcore.WorkspaceID, paneID layoutcore.PaneID) (FractionBounds, int, bool) {
@@ -1202,4 +1144,84 @@ func findPaneFractionBounds(layout *layoutcore.Layout, nodeID layoutcore.NodeID,
 // pointInRect reports whether (x, y) lies inside bounds.
 func pointInRect(x, y float32, bounds gfx.Rect) bool {
 	return x >= bounds.X && y >= bounds.Y && x < bounds.X+bounds.Width && y < bounds.Y+bounds.Height
+}
+
+// resizeActivePane moves the nearest movable divider on the requested axis within
+// the visible tab. The arrow describes divider motion from either side.
+func (state *State) resizeActivePane(action shortcutAction) {
+	id := state.deck.ActiveWorkspace()
+	layout, ok := state.deck.Layout(id)
+	if !ok || state.deck.PaneMaximized(id) {
+		return
+	}
+	axis := layoutcore.Horizontal
+	if action == shortcutPaneResizeUp || action == shortcutPaneResizeDown {
+		axis = layoutcore.Vertical
+	}
+	step := float32(0.05)
+	if action == shortcutPaneResizeLeft || action == shortcutPaneResizeUp {
+		step = -step
+	}
+	pane := state.deck.ActivePane(id)
+	root := state.workspaceViewRoot(id, layout, pane)
+	split := paneResizeSplit(layout, root, pane, axis)
+	if split == 0 {
+		return
+	}
+	state.refreshWorkspaceViews()
+	// Visible splits are in preorder. Walk back along the parent chain so
+	// a divider at its limit yields to the next ancestor on the same axis.
+	for i := len(state.paneSplits) - 1; i >= 0; i-- {
+		s := state.paneSplits[i]
+		if s.NodeID != split {
+			continue
+		}
+		node, ok := layout.Node(s.NodeID)
+		if !ok {
+			return
+		}
+		split = node.Parent
+		if s.Axis != axis {
+			continue
+		}
+		bounds := pixelBounds(state.workspacePixelBounds(state.viewport), s.Bounds)
+		room := bounds.Width - 1
+		if axis == layoutcore.Vertical {
+			room = bounds.Height - 1
+		}
+		if room <= 0 {
+			continue
+		}
+		first, second := paneSplitterLimits(bounds, axis, minimumPaneExtent(layout, node.First, axis), minimumPaneExtent(layout, node.Second, axis), s.Ratio)
+		ratio := max(first/room, min(s.Ratio+step, 1-second/room))
+		if (ratio-s.Ratio)*step <= 0 {
+			continue
+		}
+		state.applyPaneSplitRatio(s.NodeID, ratio)
+		state.paneRatioUnsaved, state.paneRatioChangedAt = true, state.now()
+		return
+	}
+}
+
+func paneResizeSplit(layout *layoutcore.Layout, root layoutcore.NodeID, pane layoutcore.PaneID, axis layoutcore.Axis) layoutcore.NodeID {
+	var find func(layoutcore.NodeID) bool
+	var split layoutcore.NodeID
+	find = func(id layoutcore.NodeID) bool {
+		node, ok := layout.Node(id)
+		if !ok {
+			return false
+		}
+		if node.Kind == layoutcore.KindLeaf {
+			return layoutcore.PaneID(node.Session) == pane
+		}
+		if !find(node.First) && !find(node.Second) {
+			return false
+		}
+		if split == 0 && node.Axis == axis {
+			split = id
+		}
+		return true
+	}
+	find(root)
+	return split
 }

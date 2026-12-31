@@ -75,7 +75,7 @@ func (state *State) paintSidebarSettingsRow(page *settingsPage) {
 		editor.summary = fmt.Sprintf(m.SettingsSidebarShownFmt, shown, total)
 		editor.summaryShown, editor.summaryTotal, editor.summaryFormat = shown, total, m.SettingsSidebarShownFmt
 	}
-	page.actionRow(m.SettingsSidebar, editor.summary, false,
+	page.valueActionRow(m.SettingsSidebar, "", editor.summary, false,
 		components.ButtonAction{ID: hitSidebarSettingsOpen, Label: m.Toolbars.Customize, Variant: components.ButtonDefault})
 }
 
@@ -135,9 +135,11 @@ func (state *State) declareSidebarSettingsBody() {
 		ui.Row().FillWidth().Height(sidebarVisibilityControlsHeight).Shrink(0).PadSides(0, 12, 6, 8).Gap(12).Items(ui.Center).Children(func() {
 			ui.Column().Grow(1).MinWidth(0).Gap(4).Children(func() {
 				ui.Text(m.HideAppNavigation).FontSize(theme.Metrics.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).Ellipsis()
-				ui.Paragraph(m.HideAppNavigationDescription, 2).FontSize(theme.Metrics.FontSizeS).Color(theme.MutedForeground).LineHeight(16)
+				if state.appNavigation.hide {
+					ui.Paragraph(m.HideAppNavigationDescription, 2).FontSize(theme.Metrics.FontSizeS).Color(theme.MutedForeground).LineHeight(16)
+				}
 			})
-			ui.Switch(state.pageFlag(state.appNavigation.hide), "").Hit(hitSettingsHideAppNavigation, m.HideAppNavigation).Shrink(0)
+			state.switchBox(hitSettingsHideAppNavigation, state.pageFlag(state.appNavigation.hide), m.HideAppNavigation)
 		})
 		editor.list = ui.List(&editor.rows, len(editor.pages), editor.rowDecl).Grow(1).MinHeight(0).FillWidth().
 			PadSides(0, 14, 0, 0).AlwaysScrollbars().ScrollbarSize(14).
@@ -168,8 +170,8 @@ func (state *State) declareSidebarEntry(row ui.ListRow) {
 			ui.Row().Grow(1).Gap(10).Items(ui.Center).Children(func() {
 				ui.Icon(lucideIcons[page.icon]).Size(18, 18).Color(color).Shrink(0)
 				ui.Text(label).FontSize(theme.Metrics.FontSizeM).Color(color).Ellipsis().Grow(1)
-				ui.Switch(state.pageFlag(checked), "").Hit(hitSidebarToggles.At(int(page.page)), label).
-					Disabled(page.page == navPageHosts).Shrink(0)
+				state.switchBox(hitSidebarToggles.At(int(page.page)), state.pageFlag(checked), label).
+					Disabled(page.page == navPageHosts)
 			})
 		})
 	})

@@ -31,6 +31,8 @@ type fakeDesktop struct {
 	quality   int
 	encoding  desktop.Encoding
 	shared    *bool
+	nextCopy  bool
+	refreshed bool
 	lockKeys  desktop.LockKeys
 	bells     int
 }
@@ -103,6 +105,13 @@ func (s *fakeDesktop) Close() error {
 	s.mu.Unlock()
 	return nil
 }
+func (s *fakeDesktop) RefreshFrame() error {
+	s.mu.Lock()
+	s.refreshed = true
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *fakeDesktop) SetQuality(depth int, encoding desktop.Encoding) error {
 	s.mu.Lock()
 	s.quality, s.encoding = depth, encoding
@@ -114,11 +123,30 @@ func (s *fakeDesktop) SetClipboardSharing(shared bool) {
 	s.shared = &shared
 	s.mu.Unlock()
 }
+func (s *fakeDesktop) ShareNextClipboardCopy() {
+	s.mu.Lock()
+	s.nextCopy = true
+	s.mu.Unlock()
+}
 func (s *fakeDesktop) SyncLockKeys(keys desktop.LockKeys) error {
 	s.mu.Lock()
 	s.lockKeys = keys
 	s.mu.Unlock()
 	return nil
+}
+
+func TestRelayDesktopOptionsCarryAlternateShell(t *testing.T) {
+	options := relayDesktopOptions(desktopremote.Request{Protocol: "rdp", AlternateShell: "sso OTP:123456"}, desktopremote.AskFuncs{}, nil)
+	if options.AlternateShell != "sso OTP:123456" {
+		t.Fatalf("relay alternate shell = %q, want %q", options.AlternateShell, "sso OTP:123456")
+	}
+}
+
+func TestRelayDesktopOptionsCarryShowLocalPointer(t *testing.T) {
+	options := relayDesktopOptions(desktopremote.Request{Protocol: "vnc", ShowLocalPointer: true}, desktopremote.AskFuncs{}, nil)
+	if !options.ShowLocalPointer {
+		t.Fatal("relay desktop options dropped the local pointer switch")
+	}
 }
 
 func TestDesktopServiceRunsProtocolOnRelay(t *testing.T) {
@@ -192,6 +220,9 @@ func TestDesktopServiceRunsProtocolOnRelay(t *testing.T) {
 				t.Fatal(err)
 			}
 			if message.Op == desktopremote.OpReady && message.Info != nil && message.Info.Protocol == "VNC" {
+				if !message.CanRefreshFrame {
+					t.Fatal("relay did not advertise the session's refresh capability")
+				}
 				ready = true
 			}
 			continue
@@ -216,8 +247,10 @@ func TestDesktopServiceRunsProtocolOnRelay(t *testing.T) {
 	send(desktopremote.Message{Op: desktopremote.OpText, Text: "typed"})
 	send(desktopremote.Message{Op: desktopremote.OpSetClipboard, Text: "copied"})
 	send(desktopremote.Message{Op: desktopremote.OpActive, Active: true})
+	send(desktopremote.Message{Op: desktopremote.OpRefreshFrame})
 	send(desktopremote.Message{Op: desktopremote.OpQuality, ColorDepth: 16, Encoding: desktop.EncodingHextile})
 	send(desktopremote.Message{Op: desktopremote.OpShared, Shared: true})
+	send(desktopremote.Message{Op: desktopremote.OpShared, Shared: true, KeepLocal: true})
 	send(desktopremote.Message{Op: desktopremote.OpLockKeys, LockKeys: desktop.LockKeys{CapsLock: true}})
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -226,8 +259,8 @@ func TestDesktopServiceRunsProtocolOnRelay(t *testing.T) {
 		done := opened.pointer == [2]int{12, 34} && opened.buttons == desktop.ButtonLeft &&
 			opened.wheel == (desktop.Wheel{Y: 3}) && opened.key != nil && opened.key.Key == desktop.KeyEnter &&
 			opened.text == "typed" && opened.clipboard == "copied" && opened.active &&
-			opened.quality == 16 && opened.encoding == desktop.EncodingHextile &&
-			opened.shared != nil && *opened.shared && opened.lockKeys.CapsLock
+			opened.refreshed && opened.quality == 16 && opened.encoding == desktop.EncodingHextile &&
+			opened.shared != nil && *opened.shared && opened.nextCopy && opened.lockKeys.CapsLock
 		opened.mu.Unlock()
 		if done {
 			break

@@ -18,6 +18,7 @@ import (
 // independent list of local and remote tabs.
 type sftpWindow struct {
 	owner              *State
+	wakeMain           func() // captured before workers start
 	panes              [2]sftpWorkspacePane
 	retired            []*sftpPaneTab // closed tabs awaiting document or outgoing-copy settlement before releasing their SSH connection
 	activeSide         int
@@ -43,6 +44,7 @@ type sftpWindow struct {
 	subtabDrag        sftpSubtabDrag
 	subtabInline      sftpSubtabInline
 	subtabContextMenu sftpSubtabContextMenu
+	containerMenu     sftpContainerMenu
 	marquee           sftpMarquee
 	deferredListings  [2]func()
 	externalConflict  uint32
@@ -52,15 +54,18 @@ type sftpWindow struct {
 	sudoSFTPOpen      bool
 	// foreign is kept for cross-window drag highlight compatibility.
 	foreign sftpForeignDrag
-	// Detached system window host state (sftp_detached_window.go).
+	// Only the wake target crosses threads. The UI owns detached and the
+	// rest of the host state; workers must not query the native window.
 	detached         bool
-	detachedWindow   *app.ContentWindow
+	detachedInactive bool // UI thread only; set by the detached window's activation callbacks
+	detachedWindow   atomic.Pointer[app.ContentWindow]
 	detachedPage     *ui.Page
 	detachedRoot     string
 	detachedSubLeft  string
 	detachedSubRight string
 	detachedSubText  string
 	chipDrag         detachedChipDrag
+	transferDock     sftpTransferDock
 }
 
 // sftpForeignDrag is a file drag from another window that would land in this
@@ -91,8 +96,29 @@ func (state *State) openSFTPWindow(source *Session) {
 		} else if existing.connected() && !existing.ownsConnection {
 			existing.syncBorrowedConnection()
 		}
-		if directory, ok := state.followedTerminalDirectory(source); ok && existing.ready() && existing.folder().path != directory {
-			w.navigateTab(existing, directory)
+		if source.files != nil && source.files.container && source.filesContainer != nil {
+			if existing.ready() {
+				w.showSessionContainerOnTab(existing, side, source)
+			} else {
+				location := source.filesContainer
+				existing.pendingContainer = &sftpPendingContainer{
+					id:     location.id,
+					name:   location.name,
+					engine: location.engine,
+					path:   sessionContainerDirectory(source.files),
+				}
+			}
+		} else if existing.ready() {
+			// A tab inside a container follows the terminal only when the terminal
+			// runs in that same container; a tab on the host follows the host
+			// folder. Entering a container stays the user's choice.
+			if existing.container != nil {
+				if directory, ok := state.containerTerminalDirectory(source, existing.container); ok && !state.sftpFollowOff && existing.folder().path != directory {
+					w.navigateTab(existing, directory)
+				}
+			} else if directory, ok := state.followedTerminalDirectory(source); ok && existing.folder().path != directory {
+				w.navigateTab(existing, directory)
+			}
 		}
 		state.presentSFTPWorkspace(useWindow)
 		state.save()
@@ -119,10 +145,11 @@ func (w *sftpWindow) wakeEmbedded() {
 		w.externalConflict = 0
 	}
 	w.owner.pumpExternalEdits()
+	w.owner.pumpRevealResults()
 }
 
 func (view *sftpView) invalidateDetached() {
-	if view != nil && view.detached != nil {
+	if view != nil && view.detached != nil && (view.paneTab == nil || !view.paneTab.closedSignal.Load()) {
 		view.detached.invalidate()
 	}
 }
@@ -176,6 +203,8 @@ func (w *sftpWindow) onClosed() {
 		return
 	}
 	w.closed = true
+	w.detachTransferOrigin()
+	w.transferDock.clearTransient()
 	w.fileProperties.close()
 	w.clearPendingSudoSFTP()
 	w.clearTransientUI()
@@ -227,7 +256,7 @@ func (state *State) confirmSFTPWindows(allow func()) bool {
 				}
 			}
 			if state.sftpWorkspaceDetached() {
-				w.detachedWindow.Show()
+				w.detachedWindow.Load().Show()
 			} else {
 				state.revealPinnedSFTPTab()
 				state.setActiveSection(sectionSFTP)
@@ -252,11 +281,12 @@ func (w *sftpWindow) invalidate() {
 	if w == nil || w.closedSignal.Load() || w.owner == nil {
 		return
 	}
-	if w.detached && w.detachedWindow != nil && !w.detachedWindow.Closed() {
-		w.detachedWindow.Invalidate()
+	// Viva's invalidator is safe even if docking closes the window after Load.
+	if win := w.detachedWindow.Load(); win != nil {
+		win.Invalidate()
 	}
-	if w.owner.options.Invalidate != nil {
-		w.owner.options.Invalidate()
+	if w.wakeMain != nil {
+		w.wakeMain()
 	}
 }
 
@@ -264,9 +294,9 @@ func (w *sftpWindow) reveal() {
 	if w == nil || w.closed || w.owner == nil {
 		return
 	}
-	if w.detached && w.detachedWindow != nil && !w.detachedWindow.Closed() {
-		w.detachedWindow.Show()
-		w.detachedWindow.Invalidate()
+	if win := w.detachedWindow.Load(); w.detached && !win.Closed() {
+		win.Show()
+		win.Invalidate()
 		return
 	}
 	w.owner.openPinnedSFTPTab()
@@ -396,26 +426,25 @@ func (w *sftpWindow) activateEntry(side, index int, doubleClick bool) {
 	w.setActiveSide(side)
 	folder.selectRow(index, 0)
 	w.markSideSelectionChanged(side)
-	local := tab.isLocal()
-	if local && doubleClick && w.owner.doubleClickLocalFile(tab.view, entry) {
+	if tab.isLocal() {
+		w.owner.activateLocalEntry(tab.view, entry, doubleClick)
 		return
 	}
+	location := path.Join(folder.path, entry.Name)
 	if entry.IsDir() {
-		location := path.Join(folder.path, entry.Name)
-		if local {
-			location = filepath.Join(folder.path, entry.Name)
-		}
 		w.navigateTab(tab, location)
+	} else if doubleClick && w.owner.remoteDoubleClickOpensExternally() {
+		w.owner.startExternalEdit(&tab.session, tab.view)
 	} else {
-		location := path.Join(folder.path, entry.Name)
-		if local {
-			location = filepath.Join(folder.path, entry.Name)
-		}
-		w.owner.openFileWindow(tab.view, location, local)
+		w.owner.openFileWindow(tab.view, location, false)
 	}
 }
 
 func (w *sftpWindow) queueSelectionFromSide(fromSide int) {
+	w.queueSelectionWith(fromSide, nil)
+}
+
+func (w *sftpWindow) queueSelectionWith(fromSide int, run sftpclient.ArchiveCommand) {
 	src := w.visibleTabOn(fromSide)
 	dst := w.visibleTabOn(1 - fromSide)
 	if src == nil || dst == nil || !src.ready() || !dst.ready() {
@@ -432,5 +461,5 @@ func (w *sftpWindow) queueSelectionFromSide(fromSide int) {
 			entries = append(entries, row.entry)
 		}
 	}
-	w.transferBetweenTabs(src, dst, entries, srcFolder.path, dstFolder.path)
+	w.transferBetweenTabsWith(src, dst, entries, srcFolder.path, dstFolder.path, run)
 }

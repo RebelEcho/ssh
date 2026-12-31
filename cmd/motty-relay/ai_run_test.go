@@ -15,7 +15,18 @@ import (
 	"motty/internal/ai/agent"
 	"motty/internal/ai/gate"
 	"motty/internal/ai/llm"
+	"motty/internal/ai/tools"
 )
+
+func TestRelayToolsReconstructOnlyKnownInAppSpecs(t *testing.T) {
+	out := relayTools([]string{tools.NameWebSearch, tools.NameNoteQuery, "invented"})
+	if len(out) != 2 || out[0].Name != tools.NameNoteQuery || out[1].Name != tools.NameWebSearch || len(out[1].Schema) == 0 {
+		t.Fatalf("wrong catalog: %+v", out)
+	}
+	if relayTools(nil) != nil || len(relayTools([]string{})) != 0 {
+		t.Fatal("nil/empty semantics changed")
+	}
+}
 
 func TestAIRunHostsAgentLoopOnRelay(t *testing.T) {
 	var requests atomic.Int32
@@ -143,5 +154,96 @@ func TestAIRunHostsAgentLoopOnRelay(t *testing.T) {
 			}
 			return
 		}
+	}
+}
+
+func TestRelayModelRetry(t *testing.T) {
+	for _, mode := range []string{"switch", "decline", "cancel", "legacy"} {
+		t.Run(mode, func(t *testing.T) {
+			var attempts, backups atomic.Int32
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 && mode == "switch" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"terminal_exec","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
+					return
+				}
+				status := 503
+				if mode == "switch" {
+					status = 429
+				}
+				http.Error(w, `{"error":{"code":"quota"}}`, status)
+			}))
+			defer primary.Close()
+			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				backups.Add(1)
+				var req struct {
+					Model    string
+					Messages []struct{ Role, Content string }
+				}
+				if json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "fallback" || r.Header.Get("Authorization") != "Bearer backup-key" || len(req.Messages) == 0 || req.Messages[len(req.Messages)-1].Content != "saved-result" {
+					t.Error("missing backup credentials, model or tool checkpoint")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"success"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+			}))
+			defer backup.Close()
+			server := httptest.NewServer(&aiRunServer{Upgrader: &websocket.Upgrader{}})
+			defer server.Close()
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			send := func(m agent.RemoteClientMessage) {
+				t.Helper()
+				if err := conn.WriteJSON(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send(agent.RemoteClientMessage{Type: "start", Start: &agent.RemoteStart{RetryModel: mode != "legacy", Provider: agent.RemoteProvider{Kind: "openai", BaseURL: primary.URL + "/v1", APIKey: "fake"}, Model: "primary", UserText: "run ls", Mode: agent.ModeAgent}})
+			tools, retries := 0, 0
+			for {
+				var msg agent.RemoteServerMessage
+				if err := conn.ReadJSON(&msg); err != nil {
+					t.Fatal(err)
+				}
+				switch msg.Type {
+				case "tool":
+					tools++
+					send(agent.RemoteToolResult(msg.ID, gate.Result{Text: "saved-result"}))
+				case "retry":
+					retries++
+					if retries > 1 || mode == "legacy" || msg.Failure == nil || msg.Failure.Code != "quota" || msg.Partial {
+						t.Fatalf("unexpected decision: %+v", msg)
+					}
+					reply := agent.RemoteClientMessage{Type: "retry_result", ID: msg.ID}
+					if mode == "switch" {
+						if msg.Failure.HTTP != 429 {
+							t.Fatal(msg.Failure)
+						}
+						reply.Retry = &agent.RemoteRetry{Provider: agent.RemoteProvider{Kind: "openai", BaseURL: backup.URL + "/v1", APIKey: "backup-key"}, Model: "fallback"}
+					} else if msg.Failure.HTTP != 503 {
+						t.Fatal(msg.Failure)
+					}
+					if mode == "cancel" {
+						reply = agent.RemoteCancel()
+					}
+					send(reply)
+				case "done":
+					if mode != "legacy" && retries != 1 {
+						t.Fatal("missing retry request")
+					}
+					if mode == "switch" {
+						if msg.Error != "" || tools != 1 || attempts.Load() != 2 || backups.Load() != 1 || len(msg.Messages) == 0 || msg.Messages[len(msg.Messages)-1].Text != "success" {
+							t.Fatalf("retry lost checkpoint: %+v", msg)
+						}
+					} else if backups.Load() != 0 || (mode == "cancel" && !msg.Canceled) || (mode != "cancel" && !strings.Contains(msg.Error, "503")) {
+						t.Fatalf("unexpected completion: %+v", msg)
+					}
+					return
+				}
+			}
+		})
 	}
 }

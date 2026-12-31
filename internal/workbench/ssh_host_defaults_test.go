@@ -20,6 +20,7 @@ func TestNewSSHHostDefaultsSeedOnlyNewHosts(t *testing.T) {
 	options := testOptions(t)
 	state := newTestState(t, options)
 	state.Click(hitAddHost)
+	chooseNewHostType(state, connectionSSH)
 	state.editor.label.Insert("Existing")
 	state.editor.address.Insert("existing.example")
 	state.Click(hitDialogSubmit)
@@ -27,7 +28,7 @@ func TestNewSSHHostDefaultsSeedOnlyNewHosts(t *testing.T) {
 	state.Click(hitSettings)
 	state.selectSettingsCategory(settingsConnection)
 	var canvas gfx.Canvas
-	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 2400})
+	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 3200})
 	for _, id := range []gfx.ID{hitSettingsSSHDefaultX11, hitSettingsSSHDefaultAgent, hitSettingsSSHDefaultShareTabs,
 		hitSettingsSSHDefaultNoHistory, hitSettingsSSHDefaultAutoRecord} {
 		if _, ok := hitByID(&canvas, id); !ok {

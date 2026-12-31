@@ -47,6 +47,7 @@ func TestEncodeKey(t *testing.T) {
 		{"page up", gfx.KeyPageUp, 0, "", false, 0, "\x1b[5~"},
 		{"page down", gfx.KeyPageDown, 0, "", false, 0, "\x1b[6~"},
 		{"ctrl+delete", gfx.KeyDelete, control, "", false, 0, "\x1b[3;5~"},
+		{"alt+delete", gfx.KeyDelete, alt, "", false, 0, "\x1b[3;3~"},
 		{"f1", gfx.KeyF1, 0, "", false, 0, "\x1bOP"},
 		{"f4", gfx.KeyF4, 0, "", false, 0, "\x1bOS"},
 		{"shift+f2", gfx.KeyF2, shift, "", false, 0, "\x1b[1;2Q"},
@@ -61,10 +62,16 @@ func TestEncodeKey(t *testing.T) {
 		{"ctrl+[", gfx.KeyUnknown, control, "[", false, 0, "\x1b"},
 		{"ctrl+\\", gfx.KeyUnknown, control, "\\", false, 0, "\x1c"},
 		{"ctrl+/", gfx.KeyUnknown, control, "/", false, 0, "\x1f"},
+		{"ctrl+_", gfx.KeyUnknown, control, "_", false, 0, "\x1f"},
+		{"ctrl+~", gfx.KeyUnknown, control, "~", false, 0, "\x1e"},
+		{"ctrl+?", gfx.KeyUnknown, control, "?", false, 0, "\x7f"},
 		{"ctrl+2", gfx.KeyUnknown, control, "2", false, 0, "\x00"},
 		{"ctrl+8", gfx.KeyUnknown, control, "8", false, 0, "\x7f"},
 		{"ctrl+alt+c", gfx.KeyUnknown, control | alt, "c", false, 0, "\x1b\x03"},
 		{"alt+x", gfx.KeyUnknown, alt, "x", false, 0, "\x1bx"},
+		{"alt+b", gfx.KeyUnknown, alt, "b", false, 0, "\x1bb"},
+		{"alt+f", gfx.KeyUnknown, alt, "f", false, 0, "\x1bf"},
+		{"alt+v", gfx.KeyUnknown, alt, "v", false, 0, "\x1bv"},
 		{"ctrl+1 has no control code", gfx.KeyUnknown, control, "1", false, 0, ""},
 		{"command chords belong to the application", gfx.KeyUnknown, meta, "c", false, 0, ""},
 		{"command+left goes to the start of the line", gfx.KeyLeft, meta, "", false, 0, "\x01"},
@@ -86,11 +93,11 @@ func TestEncodeKey(t *testing.T) {
 		{"ctrl+backspace of a Ctrl+H host still deletes a word", gfx.KeyBackspace, control, "", false, CtrlHByte, "\x17"},
 		{"ctrl+8 of a Ctrl+H host is still DEL", gfx.KeyUnknown, control, "8", false, CtrlHByte, "\x7f"},
 	} {
-		backspace := test.backspace
-		if backspace == 0 {
-			backspace = DeleteByte
+		var keys DeleteKeys
+		if test.backspace == CtrlHByte {
+			keys.Backspace = DeleteSequenceCtrlH
 		}
-		got := string(EncodeKey(test.key, test.modifiers, test.text, test.appCursor, backspace))
+		got := string(EncodeKey(test.key, test.modifiers, test.text, test.appCursor, keys))
 		if got != test.want {
 			t.Errorf("%s: %q, want %q", test.name, got, test.want)
 		}

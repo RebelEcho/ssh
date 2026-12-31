@@ -19,7 +19,7 @@ func (w *sftpWindow) declarePaneEmpty(side int, bounds gfx.Rect) {
 	pal, m := state.pal, state.messages.SFTPWindow
 	theme := state.Theme()
 	divider := state.sftpPaneDivider()
-	ui.Column().Fill().Center().Pad(24).Background(state.sftpPaneListBg()).Children(func() {
+	ui.Column().Fill().Center().Pad(24).Children(func() {
 		ui.Column().Width(min(300, max(bounds.Width-32, 160))).Gap(10).Items(ui.Center).Children(func() {
 			ui.Row().Size(44, 44).Center().Radius(cornerPx(10)).Background(state.sftpPaneControlBg()).Border(1, divider).Children(func() {
 				ui.Icon(lucideIcons[iconFolderOpen]).Size(20, 20).Color(pal.muted)
@@ -48,7 +48,7 @@ func (w *sftpWindow) declarePaneHostPicker(side int, bounds gfx.Rect) {
 	picker.groups = append(picker.groups, sftpPickerGroupAll, sftpPickerGroupConn)
 	seenGroups := make(map[string]struct{})
 	for _, host := range state.hosts {
-		if !host.isSSH() || host.bootTerminal() || host.ID == localHostID || host.Group == "" {
+		if !host.fileEndpoint() || host.Group == "" {
 			continue
 		}
 		if _, ok := seenGroups[host.Group]; !ok {
@@ -137,7 +137,7 @@ func (w *sftpWindow) declarePaneHostPicker(side int, bounds gfx.Rect) {
 								continue
 							}
 							host := picker.hosts[index]
-							live := state.connectedSessionForHostID(host.ID, host.linkOrigin) != nil
+							live := state.connectedFileSessionForHost(host) != nil
 							rowID := sftpPanePickerHostHits[side].At(index)
 							hovered := ui.Canvas().Hovered() == rowID
 							baseBg := controlBg
@@ -149,14 +149,10 @@ func (w *sftpWindow) declarePaneHostPicker(side int, bounds gfx.Rect) {
 							if tabColored(host.Color) {
 								border = tabBorderColor(pal, host.Color, false)
 							}
-							addr := state.sessionAddress(host)
-							displayAddr := addr
-							if state.hostPrivacy.enabled {
-								displayAddr = "••••••"
-							}
+							displayAddr, detail := state.sftpPickerHostAddress(host)
 							hint := host.Label
-							if !state.hostPrivacy.enabled && addr != "" {
-								hint += "\n" + addr
+							if !state.hostPrivacy.enabled && detail != "" {
+								hint += "\n" + detail
 							}
 							if host.Group != "" {
 								hint += "\n" + host.Group
@@ -188,6 +184,26 @@ func (w *sftpWindow) declarePaneHostPicker(side int, bounds gfx.Rect) {
 			})
 		})
 	})
+}
+
+// sftpPickerHostAddress formats a host picker card's connection line the same
+// way session tabs do: protocol followed by the address, e.g. "SSH user@host:22".
+// Privacy mode masks the whole line.
+func (state *State) sftpPickerHostAddress(host Host) (display, detail string) {
+	addr := state.sessionAddress(host)
+	protocol := state.hostProtocolTagLabel(host)
+	switch {
+	case protocol != "" && addr != "":
+		detail = protocol + " " + addr
+	case protocol != "":
+		detail = protocol
+	default:
+		detail = addr
+	}
+	if state.hostPrivacy.enabled {
+		return "••••••", ""
+	}
+	return detail, detail
 }
 
 // subtabHost resolves the live Host metadata for a pane sub-tab so its icon,
@@ -272,7 +288,7 @@ func (tab *sftpPaneTab) subtabHoverHint() string {
 	var lines []string
 	title := tab.title()
 	if !tab.isLocal() && tab.view != nil && tab.view.sudo {
-		title += " · " + m.SFTPModeToggle
+		title += " (" + m.SFTPModeToggle + ")"
 	}
 	if title != "" {
 		lines = append(lines, title)
@@ -1117,6 +1133,11 @@ func (w *sftpWindow) clickPaneWorkspaceControl(id gfx.ID) bool {
 		case sftpPaneConnectStart[side]:
 			if tab := w.visibleTabOn(side); tab != nil && tab.pendingConnect {
 				w.connectPendingTab(tab, true)
+			}
+			return true
+		case sftpPaneContainer[side]:
+			if tab := w.visibleTabOn(side); tab != nil {
+				w.toggleContainerMenu(side, tab)
 			}
 			return true
 		}

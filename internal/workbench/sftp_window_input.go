@@ -336,7 +336,7 @@ func (w *sftpWindow) localListBlocked() bool {
 	if w == nil {
 		return true
 	}
-	return w.anyModalOpen() || w.ui.menuOpen || w.headerMenuOpen() || w.anyPlacesMenuOpen() || w.anySubtabMenuOpen() || w.subtabContextMenu.open || w.subtabInlineActive()
+	return w.anyModalOpen() || w.ui.menuOpen || w.headerMenuOpen() || w.displaySettingsOpen() || w.anyPlacesMenuOpen() || w.anySubtabMenuOpen() || w.subtabContextMenu.open || w.subtabInlineActive() || w.containerMenu.open
 }
 
 func (w *sftpWindow) anyPlacesMenuOpen() bool {
@@ -424,7 +424,7 @@ func (w *sftpWindow) setListOffset(side int, offset float32) float32 {
 func (w *sftpWindow) dropTargetSide(side int, x, y float32) (target string, row int, valid bool) {
 	row = -1
 	tab := w.visibleTabOn(side)
-	if tab == nil || !tab.ready() || w.sideBusy(side) || w.anyModalOpen() || w.ui.menuOpen || w.headerMenuOpen() || w.anyPlacesMenuOpen() || !pointInRect(x, y, w.ui.list[side]) {
+	if tab == nil || !tab.ready() || w.sideBusy(side) || w.anyModalOpen() || w.ui.menuOpen || w.headerMenuOpen() || w.displaySettingsOpen() || w.anyPlacesMenuOpen() || !pointInRect(x, y, w.ui.list[side]) {
 		return
 	}
 	folder := tab.folder()
@@ -452,12 +452,20 @@ func (w *sftpWindow) sameSideMoveTarget(x, y float32) sftpMoveTarget {
 	}
 	side := w.drag.fromSide
 	tab := w.visibleTabOn(side)
-	if tab == nil || tab.id != w.drag.fromTabID || !tab.ready() || w.sideBusy(side) || w.anyModalOpen() || w.ui.menuOpen || w.headerMenuOpen() || w.anyPlacesMenuOpen() {
+	if tab == nil || tab.id != w.drag.fromTabID || !tab.ready() || w.sideBusy(side) || w.anyModalOpen() || w.ui.menuOpen || w.headerMenuOpen() || w.displaySettingsOpen() || w.anyPlacesMenuOpen() {
 		return sftpMoveTarget{}
 	}
 	local := tab.isLocal()
 	folder := tab.folder()
 	if folder == nil || folder.path == "" {
+		return sftpMoveTarget{}
+	}
+	if row := w.ui.parentRow[side]; row.Width > 0 && row.Height > 0 && pointInRect(x, y, row) {
+		if !w.upDisabled(side) {
+			if parent := w.parentDirectory(side); parent != "" && validFileMoveTarget(local, w.drag.sourceDir, w.drag.entries, parent) {
+				return sftpMoveTarget{kind: sftpMoveTargetParent, dir: parent, row: -1, rect: row, clip: row}
+			}
+		}
 		return sftpMoveTarget{}
 	}
 	if pointInRect(x, y, w.ui.list[side]) {
@@ -531,6 +539,18 @@ func (w *sftpWindow) pointer(event gfx.PointerEvent) gfx.EventResult {
 		if !w.commitSubtabInline() {
 			return gfx.EventResult{Handled: true, Focus: hitSFTPSubtabInline, Repaint: true}
 		}
+	}
+	if event.Kind == gfx.PointerDown && event.Target == hitSFTPTransferDockSplit && event.Button == gfx.PointerButtonPrimary && event.DoubleClick() {
+		w.transferDock.resetHeight(w.owner)
+		return handled
+	}
+	if event.Kind == gfx.PointerDown && event.Button == gfx.PointerButtonPrimary && tree.Within(event.Target.Scope(), sftpTransferDockHits) {
+		w.captureDockPress(event.Target)
+	} else if event.Kind == gfx.PointerUp && w.transferDock.pressedID != (gfx.ID{}) && event.Target != w.transferDock.pressedID {
+		w.transferDock.clearPressed()
+	}
+	if !w.hasActivePointerCapture() && (w.transferDockHitInside(event.X, event.Y) || w.isDockTarget(event.Target)) {
+		return gfx.EventResult{}
 	}
 	if event.Kind == gfx.PointerDown {
 		for side, id := range sftpWindowParentRow {
@@ -760,6 +780,13 @@ func (w *sftpWindow) click(id gfx.ID) {
 			}
 			w.externalConflict = 0
 		}
+		if id == hitSFTPWindowExternalReload {
+			if problem := w.owner.reloadOverConflict(w.externalConflict); problem != "" {
+				w.owner.fileOpenNotice(w, w.owner.messages.Tools.ExtEditConflictTitle, problem, components.ToastWarning)
+				return
+			}
+			w.externalConflict = 0
+		}
 		if id == hitSFTPWindowExternalKeep {
 			w.owner.keepAfterConflict(w.externalConflict)
 			w.externalConflict = 0
@@ -777,6 +804,9 @@ func (w *sftpWindow) click(id gfx.ID) {
 		side, tabID := w.subtabContextMenu.side, w.subtabContextMenu.tabID
 		w.closeSubtabContextMenu()
 		w.chooseSubtabContextMenuFor(side, tabID, id)
+		return
+	}
+	if w.clickContainerMenuPopup(id) {
 		return
 	}
 	if w.clickPaneWorkspaceControl(id) {
@@ -822,12 +852,19 @@ func (w *sftpWindow) click(id gfx.ID) {
 			w.editFolderFavoriteOnSide(side)
 			return
 		}
+		if id == sftpPanePlacesCopy[side] {
+			if tab := w.visibleTabOn(side); tab != nil {
+				w.setActiveSide(side)
+				w.owner.copySFTPCurrentPath(tab.view)
+			}
+			return
+		}
 		if id == sftpPaneTransferBtn[side] {
 			w.setActiveSide(side)
 			w.queueSelectionFromSide(side)
 			return
 		}
-		if column, ok := id.In(sftpWindowSortHits[side]); ok && column < int(sftpColumnCount) && w.owner.sftpColumns.enabled(sftpColumnKey(column)) {
+		if column, ok := id.In(sftpWindowSortHits[side]); ok && column < int(sftpColumnCount) && w.ui.panes[side].columns.enabled(sftpColumnKey(column)) {
 			if tab := w.visibleTabOn(side); tab != nil {
 				w.cancelDrag()
 				w.setActiveSide(side)
@@ -899,11 +936,12 @@ func (w *sftpWindow) refreshSide(side int) {
 		w.owner.refreshLocalDirectory(tab.view)
 	} else if tab.pendingConnect {
 		w.connectPendingTab(tab, true)
-	} else if tab.canReconnectOwned() && !tab.view.busy {
+	} else if tab.canReconnectOwned() {
 		tab.dialOwned(false)
 	} else if !tab.view.busy && tab.connected() {
 		tab.view.forgetListings()
-		w.owner.listSFTP(tab.view, tab.view.path)
+		target, _ := w.owner.prepareSFTPReverify(tab.view, tab.view.path, true)
+		w.owner.listSFTP(tab.view, target)
 	}
 }
 
@@ -917,7 +955,7 @@ func (w *sftpWindow) activate() {
 			continue
 		}
 		folder := tab.folder()
-		if folder == nil || folder.pathEditing || tab.view.editPath != "" {
+		if folder == nil || folder.pathEditing {
 			continue
 		}
 		if tab.isLocal() {
@@ -966,6 +1004,13 @@ func (w *sftpWindow) textInput(context app.TextInputContext) *app.TextInput {
 			w.panes[side].picker.searchInput = app.TextInput{Editor: &w.panes[side].picker.searchEditor}
 			return &w.panes[side].picker.searchInput
 		}
+	}
+	if w.containerMenu.open && context.ID == hitSFTPContainerSearch {
+		if w.containerMenu.side >= 0 && w.containerMenu.side <= 1 {
+			w.activeSide = w.containerMenu.side
+		}
+		w.containerMenu.searchInput = app.TextInput{Editor: &w.containerMenu.searchEditor}
+		return &w.containerMenu.searchInput
 	}
 	if context.ID == hitSFTPSubtabInline && w.subtabInlineActive() {
 		w.subtabInline.input.Editor = &w.subtabInline.editor
@@ -1026,6 +1071,9 @@ func (w *sftpWindow) startPathEditing(side int) gfx.EventResult {
 	folder.pathEditing = true
 	w.setActiveSide(side)
 	w.cancelDrag()
+	// Clicking the path asks for the whole path (#3549): the editor opens
+	// with everything selected so a copy or an overwrite is one step.
+	app.TextEvent{Kind: app.TextCommandEvent, Command: app.TextSelectAll}.Apply(folder.pathInput())
 	return gfx.EventResult{Handled: true, Repaint: true, Focus: sftpWindowPath[side], FocusVisible: true}
 }
 
@@ -1124,7 +1172,7 @@ func (w *sftpWindow) key(event gfx.KeyEvent) gfx.EventResult {
 			return result
 		}
 		if event.Key == gfx.KeyEscape {
-			w.owner.closeSFTPDialog(dtab.view)
+			w.owner.clickSFTPDialog(dtab.view, hitSFTPDialogCancel)
 			return handled
 		}
 		if event.Key == gfx.KeyEnter && (event.Target == hitSFTPDialogField || event.Target == hitSFTPDialogField2 || event.Target == hitSFTPDialogSubmit || (dtab.view.dialog == sftpDialogExtract && event.Target == hitSFTPExtractDirect && event.Modifiers == 0)) {
@@ -1144,6 +1192,30 @@ func (w *sftpWindow) key(event gfx.KeyEvent) gfx.EventResult {
 		return result
 	}
 	if event.Target == hitSFTPSubtabInline {
+		return gfx.EventResult{}
+	}
+	if event.Key == gfx.KeyEscape && !event.Repeat && (w.transferDock.details.pinned != 0 || w.transferDock.details.showing != 0) {
+		w.transferDock.details.dismiss()
+		return handled
+	}
+	if event.Target == hitSFTPTransferDockSearch {
+		if event.Key == gfx.KeyEscape && !event.Repeat && w.transferDock.query != "" {
+			w.transferDock.search.SetText("")
+			w.transferDock.query = ""
+			w.transferDock.pendingScrollReset = true
+			w.transferDock.details.dismiss()
+			return handled
+		}
+		return gfx.EventResult{}
+	}
+	if w.isDockTarget(event.Target) {
+		if event.Target == hitSFTPTransferDockSplit || event.Target == hitSFTPTransferDockList ||
+			(w.transferDock.filterScope != 0 && event.Target.Scope() == w.transferDock.filterScope) {
+			return gfx.EventResult{}
+		}
+		if (event.Key == gfx.KeyEnter || event.Key == gfx.KeySpace) && !event.Repeat && w.clickTransferDock(event.Target) {
+			return handled
+		}
 		return gfx.EventResult{}
 	}
 	// Escape cancels active sub-tab drag, closes open menus/popovers, or exits host picker.
@@ -1183,7 +1255,9 @@ func (w *sftpWindow) key(event gfx.KeyEvent) gfx.EventResult {
 		}
 	}
 	if event.Key == gfx.KeyEscape {
-		if w.headerMenuOpen() {
+		if w.displaySettingsOpen() {
+			w.closeDisplaySettings()
+		} else if w.headerMenuOpen() {
 			w.closeHeaderMenu()
 		} else if result, ok := w.filterEscape(event); ok {
 			return result
@@ -1218,7 +1292,7 @@ func (w *sftpWindow) key(event gfx.KeyEvent) gfx.EventResult {
 		}
 		return handled
 	}
-	if w.headerMenuOpen() || w.ui.menuOpen || w.anyPlacesMenuOpen() || w.anyModalOpen() {
+	if w.headerMenuOpen() || w.displaySettingsOpen() || w.ui.menuOpen || w.anyPlacesMenuOpen() || w.anyModalOpen() {
 		return gfx.EventResult{}
 	}
 	if !event.Repeat && event.Modifiers == 0 && (event.Key == gfx.KeyEnter || event.Key == gfx.KeySpace) {
@@ -1287,6 +1361,37 @@ func (w *sftpWindow) key(event gfx.KeyEvent) gfx.EventResult {
 		return handled
 	}
 	if !inList {
+		// 从容器菜单切换回来后焦点可能仍在工具栏按钮上；F2 仍应对当前选中项生效。
+		if event.Key == gfx.KeyF2 && !w.containerMenu.open && !event.Repeat && event.Modifiers == 0 {
+			candidates := make([]int, 0, 3)
+			addSide := func(side int) {
+				if side < 0 || side > 1 {
+					return
+				}
+				for _, existing := range candidates {
+					if existing == side {
+						return
+					}
+				}
+				candidates = append(candidates, side)
+			}
+			if s, ok := w.targetSide(event.Target); ok {
+				addSide(s)
+			}
+			addSide(w.activeSide)
+			addSide(1 - w.activeSide)
+			for _, side := range candidates {
+				tab := w.visibleTabOn(side)
+				if tab == nil || !tab.ready() || w.listBlockedForSide(side) {
+					continue
+				}
+				tab.view.local = tab.isLocal()
+				if w.owner.beginSFTPRename(tab.view) {
+					w.setActiveSide(side)
+					return handled
+				}
+			}
+		}
 		return gfx.EventResult{}
 	}
 	tab := w.visibleTabOn(side)
@@ -1357,7 +1462,9 @@ func (w *sftpWindow) key(event gfx.KeyEvent) gfx.EventResult {
 }
 
 func (w *sftpWindow) shortcut(event gfx.KeyEvent) gfx.EventResult {
-	if event.Release || event.Target == hitSFTPInlineRename || event.Target == hitSFTPSubtabInline {
+	if event.Release || event.Target == hitSFTPInlineRename || event.Target == hitSFTPSubtabInline ||
+		event.Target == hitSFTPTransferDockSearch || w.isDockTarget(event.Target) ||
+		(w.detached && w.detachedPage != nil && w.detachedPage.Overlay()) {
 		return gfx.EventResult{}
 	}
 	if event.Modifiers&^gfx.ModifierShift == 0 {
@@ -1462,7 +1569,7 @@ func (w *sftpWindow) shortcut(event gfx.KeyEvent) gfx.EventResult {
 }
 
 func (w *sftpWindow) scroll(event gfx.ScrollEvent) gfx.EventResult {
-	if w.openBookmarkTab() != nil || w.headerMenuOpen() || w.ui.menuOpen || w.anyPlacesMenuOpen() || w.subtabContextMenu.open {
+	if w.openBookmarkTab() != nil || w.headerMenuOpen() || w.displaySettingsOpen() || w.ui.menuOpen || w.anyPlacesMenuOpen() || w.subtabContextMenu.open {
 		return gfx.EventResult{}
 	}
 	for side := range 2 {
@@ -1470,11 +1577,18 @@ func (w *sftpWindow) scroll(event gfx.ScrollEvent) gfx.EventResult {
 			return gfx.EventResult{}
 		}
 	}
-	if dtab := w.openDialogTab(); dtab != nil && dtab.view.dialog == sftpDialogPickFolder {
+	if w.containerMenu.open && w.containerMenu.menuRect.Width > 0 && pointInRect(event.X, event.Y, w.containerMenu.menuRect) {
+		return gfx.EventResult{}
+	}
+	if dtab := w.openDialogTab(); dtab != nil && (dtab.view.dialog == sftpDialogPickFolder || dtab.view.acl != nil) {
 		return gfx.EventResult{}
 	}
 	if w.anyModalOpen() {
 		return gfx.EventResult{Handled: true}
+	}
+	if w.transferDockHitInside(event.X, event.Y) {
+		w.transferDock.details.dismiss()
+		return gfx.EventResult{}
 	}
 	for side := range 2 {
 		pane := &w.panes[side]
@@ -1507,7 +1621,11 @@ func (w *sftpWindow) scroll(event gfx.ScrollEvent) gfx.EventResult {
 		}
 		folder := tab.folder()
 		horizontal := event.DeltaX != 0 || event.Modifiers&gfx.ModifierShift != 0
-		if scroll := folder.listScroll; scroll != nil && scroll.MaxX() > 0 && horizontal {
+		if scroll := folder.listScroll; scroll != nil && (horizontal && scroll.MaxX() > 0 || onList && !horizontal && scroll.Max() > 0) {
+			if !horizontal && !event.Precise && event.Pages == 0 {
+				event.DeltaY = event.StepY(sftpRowHeight)
+			}
+			folder.wheel = 0
 			result := scroll.Wheel(event)
 			tab.offset, tab.offsetSynced = scroll.Offset, scroll.Offset
 			w.ui.offset[side], w.ui.offsetSynced[side] = scroll.Offset, scroll.Offset
@@ -1538,6 +1656,10 @@ func (w *sftpWindow) fileDrop(event gfx.FileDropEvent) gfx.EventResult {
 		return gfx.EventResult{Repaint: true}
 	}
 	if w.anyModalOpen() {
+		w.cancelDrag()
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+	if w.transferDockHitInside(event.X, event.Y) {
 		w.cancelDrag()
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
@@ -1578,6 +1700,14 @@ func (w *sftpWindow) clickFileMenuAction(id gfx.ID) {
 	tab.view.local = local
 	if id == hitSFTPCopyCurrentPath {
 		w.owner.copySFTPCurrentPath(tab.view)
+		return
+	}
+	if id == hitSFTPMenuAskAI {
+		w.owner.aiAskAboutSFTP(&tab.session, tab.view)
+		return
+	}
+	if id == hitSFTPWindowMenuRefresh {
+		w.refreshSide(side)
 		return
 	}
 	if id == hitSFTPMenuSudo {

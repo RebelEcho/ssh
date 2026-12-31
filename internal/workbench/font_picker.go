@@ -131,6 +131,10 @@ type fontsUI struct {
 	// the user's choice, is never saved, and is not offered in the picker.
 	symbol string
 	fontList
+	// available is every installed family read while validating the saved
+	// terminal face; it filters saved fallbacks without measuring all
+	// fixed-pitch candidates at start, until the picker reads that list.
+	available []string
 	// kind is what the picker is open for; the fields below are the picker's,
 	// whichever it is open for.
 	kind fontPickerKind
@@ -165,11 +169,7 @@ type fontsUI struct {
 	// the read and the next opening starts clean.
 	pickerLoad *ui.EffectState[[]string, int]
 
-	// text is the description the settings row shows; textFor and textLang are what
-	// it was made for.
-	text, textFor string
-	textLang      i18n.Language
-	// fallbackText is the same for the fallback row.
+	// Cached description of the fallback fonts row.
 	fallbackText, fallbackFor string
 	fallbackLang              i18n.Language
 	// actions are the fallback row's buttons, cached for the settings page's
@@ -190,28 +190,16 @@ func (state *State) fontName() string {
 	return state.messages.SettingsTerminalFontSystem
 }
 
-// fontDescription is the settings row's explanation: what the font is now. It is
-// made again only when that changes.
-func (state *State) fontDescription() string {
-	name := state.fontName()
-	if state.fonts.textFor != name || state.fonts.textLang != state.language || state.fonts.text == "" {
-		state.fonts.textFor, state.fonts.textLang = name, state.language
-		state.fonts.text = fmt.Sprintf(state.messages.Tools.FontCurrentFmt, name)
-	}
-	return state.fonts.text
-}
-
-// fallbackDescription is the explanation of the fallback fonts row: the families in
-// order, or what the row is for while there are none.
+// fallbackDescription lists the configured families in order.
 func (state *State) fallbackDescription() string {
 	fonts := &state.fonts
 	if len(fonts.fallbacks) == 0 {
-		return state.messages.Tools.FontFallbackEmpty
+		return ""
 	}
 	key := strings.Join(fonts.fallbacks, "\n")
 	if fonts.fallbackFor != key || fonts.fallbackLang != state.language || fonts.fallbackText == "" {
 		fonts.fallbackFor, fonts.fallbackLang = key, state.language
-		fonts.fallbackText = fmt.Sprintf(state.messages.Tools.FontFallbackFmt, strings.Join(fonts.fallbacks, " · "))
+		fonts.fallbackText = fmt.Sprintf(state.messages.Tools.FontFallbackFmt, strings.Join(fonts.fallbacks, ", "))
 	}
 	return fonts.fallbackText
 }
@@ -220,10 +208,13 @@ func (state *State) fallbackDescription() string {
 // been read every family is taken to be installed: the face is made again once it
 // arrives.
 func (state *State) installedFamily(family string) bool {
-	if state.fonts.installed == nil {
-		return true
+	if state.fonts.installed != nil {
+		return slices.Contains(state.fonts.installed, family)
 	}
-	return slices.Contains(state.fonts.installed, family)
+	if len(state.fonts.available) > 0 {
+		return slices.Contains(state.fonts.available, family)
+	}
+	return true
 }
 
 // terminalFace is the face the terminal draws in: the font with the fallbacks that
@@ -320,18 +311,20 @@ func (state *State) listFonts(list func() []string, fn func(*State, []string)) {
 // is still installed, and falls back to the system face when it is not. The
 // fallback families that are not installed are left out of the face, but stay in the
 // saved list: a copy carried to another computer keeps what was chosen there.
+// It reads every installed family, not the measured fixed-pitch list: measuring
+// candidates takes seconds on a desktop with many fonts and is the picker's job.
 func (state *State) validateTerminalFont() {
 	if state.fonts.family == "" && len(state.fonts.fallbacks) == 0 {
 		return
 	}
 	family := state.fonts.family
-	state.listFonts(state.options.MonoFamilies, func(s *State, families []string) {
-		s.fonts.installed = families
+	state.listFonts(state.options.FontFamilies, func(s *State, families []string) {
+		s.fonts.available = families
 		s.fonts.built = false
 		if s.fonts.family != family {
 			return // the user chose another while the list was being read
 		}
-		if family != "" && !slices.Contains(families, family) {
+		if family != "" && len(families) > 0 && !slices.Contains(families, family) {
 			s.fonts.family, s.fonts.classic = "", false
 			s.applyTerminalFace()
 			s.status = fmt.Sprintf(s.messages.Tools.FontMissingFmt, family)

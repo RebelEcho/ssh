@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -14,7 +15,9 @@ import (
 	"motty/internal/ai/agent"
 	"motty/internal/ai/gate"
 	"motty/internal/ai/llm"
+	"motty/internal/ai/routing"
 	"motty/internal/ai/store"
+	"motty/internal/ai/tools"
 )
 
 // aiRunServer hosts the assistant's agent loop and model requests on the relay.
@@ -87,7 +90,7 @@ func (run *aiRunConn) serve() {
 			run.steerMu.Lock()
 			run.steers = append(run.steers, message.Text)
 			run.steerMu.Unlock()
-		case "tool_result":
+		case "tool_result", "retry_result":
 			run.pendingMu.Lock()
 			waiter := run.pending[message.ID]
 			delete(run.pending, message.ID)
@@ -131,10 +134,8 @@ func (run *aiRunConn) takeSteers() []string {
 	return out
 }
 
-// callTool asks the browser page to run one gate call and waits for its
-// result. Cancelling the run cancels the wait, so a stop never hangs on an
-// unanswered approval dialog.
-func (run *aiRunConn) callTool(ctx context.Context, name string, raw []byte) gate.Result {
+// askPage correlates each interactive decision with its request.
+func (run *aiRunConn) askPage(ctx context.Context, request agent.RemoteServerMessage) (agent.RemoteClientMessage, error) {
 	run.pendingMu.Lock()
 	run.nextID++
 	id := run.nextID
@@ -146,23 +147,54 @@ func (run *aiRunConn) callTool(ctx context.Context, name string, raw []byte) gat
 		delete(run.pending, id)
 		run.pendingMu.Unlock()
 	}()
-	if err := run.write(agent.RemoteServerMessage{Type: "tool", ID: id, Name: name, Args: string(raw)}); err != nil {
-		return gate.Result{Text: "the page could not be reached: " + err.Error(), IsError: true}
+	request.ID = id
+	if err := run.write(request); err != nil {
+		return agent.RemoteClientMessage{}, err
 	}
 	select {
 	case message := <-waiter:
-		if message.Error != "" {
-			return gate.Result{Text: message.Error, IsError: true}
+		if message.Type != request.Type+"_result" {
+			return agent.RemoteClientMessage{}, errors.New("unexpected relay response")
 		}
-		if message.Result == nil {
-			return gate.Result{Text: "the page returned no tool result", IsError: true}
-		}
-		return *message.Result
+		return message, nil
 	case <-ctx.Done():
-		return gate.Result{Text: "the tool call was canceled", IsError: true}
+		return agent.RemoteClientMessage{}, ctx.Err()
 	}
 }
 
+func (run *aiRunConn) retryModel(ctx context.Context, err error, partial bool) (llm.Provider, string, string, bool) {
+	if errors.Is(err, context.Canceled) {
+		return nil, "", "", false
+	}
+	failure := routing.Classify(err)
+	reply, e := run.askPage(ctx, agent.RemoteServerMessage{Type: "retry", Failure: &failure, Partial: partial})
+	v := reply.Retry
+	if e != nil || v == nil || v.Model == "" {
+		return nil, "", "", false
+	}
+	provider, e := relayProvider(v.Provider)
+	return provider, v.Model, v.ReasoningEffort, e == nil
+}
+
+// callTool asks the browser page to run one gate call and waits for its
+// result. Cancelling the run cancels the wait, so a stop never hangs on an
+// unanswered approval dialog.
+func (run *aiRunConn) callTool(ctx context.Context, name string, raw []byte) gate.Result {
+	message, err := run.askPage(ctx, agent.RemoteServerMessage{Type: "tool", Name: name, Args: string(raw)})
+	if ctx.Err() != nil {
+		return gate.Result{Text: "the tool call was canceled", IsError: true}
+	}
+	if err != nil {
+		return gate.Result{Text: "the page could not be reached: " + err.Error(), IsError: true}
+	}
+	if message.Error != "" {
+		return gate.Result{Text: message.Error, IsError: true}
+	}
+	if message.Result == nil {
+		return gate.Result{Text: "the page returned no tool result", IsError: true}
+	}
+	return *message.Result
+}
 func (run *aiRunConn) execute(ctx context.Context, start *agent.RemoteStart) {
 	defer run.wg.Done()
 	defer run.cancelRun()
@@ -192,6 +224,10 @@ func (run *aiRunConn) execute(ctx context.Context, start *agent.RemoteStart) {
 		Steer:              run.takeSteers,
 		RunTool:            run.callTool,
 	}
+	if start.RetryModel {
+		config.RetryModel = run.retryModel
+	}
+	config.Tools = relayTools(start.Tools)
 	history := agent.DecodeMessages(start.History)
 	messages, runErr := agent.Run(ctx, config, history, start.UserText, func(event agent.Event) {
 		_ = run.write(agent.RemoteServerMessage{Type: "event", Event: &event})
@@ -207,6 +243,20 @@ func (run *aiRunConn) execute(ctx context.Context, start *agent.RemoteStart) {
 	_ = run.write(done)
 }
 
+func relayTools(names []string) []tools.Spec {
+	if names == nil {
+		return nil
+	}
+	out := []tools.Spec{}
+	catalog := append(tools.InApp(), tools.SelectedUpload())
+	for _, spec := range catalog {
+		if slices.Contains(names, spec.Name) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
 // relayProvider builds the provider whose HTTP requests the relay performs
 // directly. CLI providers run a local program on the user's machine, which the
 // relay does not have.
@@ -215,6 +265,7 @@ func relayProvider(provider agent.RemoteProvider) (llm.Provider, error) {
 		BaseURL: provider.BaseURL, ModelsURL: provider.ModelsURL,
 		APIKey: provider.APIKey, AuthStyle: provider.AuthStyle,
 		ProxyURL: provider.ProxyURL, ProxyPassword: provider.ProxyPassword,
+		Headers: provider.Headers,
 	}
 	switch provider.Kind {
 	case store.KindAnthropic:

@@ -88,12 +88,12 @@ func (state *State) documentTabHint(d *fileDocument) string {
 	}
 	if d.note != nil {
 		if d.source != "" {
-			return d.source + " · " + d.name
+			return d.name + "\n" + d.source
 		}
 		return d.name
 	}
 	if d.source != "" && d.location != "" {
-		return d.source + " · " + d.location
+		return d.location + "\n" + d.source
 	}
 	if d.location != "" {
 		return d.location
@@ -342,27 +342,34 @@ func (state *State) declareDocumentBarTab(doc *fileDocument, probe bool, geometr
 	active := state.activeSection == sectionDocument && state.activeDocumentTab == doc.tabID
 	hovered := ui.Canvas().Hovered() == id || ui.Canvas().Hovered() == closeID
 	foreground := pal.muted
-	fill, edge := pal.tab, pal.line
-	switch {
-	case active:
-		fill, edge, foreground = pal.tabActive, pal.windowStroke, pal.text
-	case hovered:
-		fill, foreground = pal.tabHover, pal.text
+	if active || hovered {
+		foreground = pal.text
 	}
+	edge := pal.line
+	if active {
+		edge = pal.windowStroke
+	}
+	fill := tabBase(pal, id, active, hovered)
 	entry.base, entry.background, entry.foreground = fill, fill, foreground
 	label := state.documentTabTitle(doc)
 	hint := state.documentTabHint(doc)
 	entry.label = label
 	entry.glided, entry.glideScroll = true, gfx.Point{X: scroll}
+	tabOptions := gfx.HitOptions{Role: gfx.RoleTab, Selected: active}
+	if state.tabHintAllowed(id) {
+		tabOptions.Hint = hint
+	}
 	entry.box = ui.Row().Size(geometry.widthAt(index), barTabHeight).Shrink(0).MarginSides(0, barGap, 0, first).
 		Glide(tabGlideMotion, gfx.Point{X: scroll}).HitOutset(barTabReach, 0, barTabReach, 0).PadSides(0, 3, 0, 4).Items(ui.Center).Radius(radius.item).Border(1, edge).Background(fill).
-		HitWith(id, label, gfx.HitOptions{Role: gfx.RoleTab, Selected: active, Hint: hint}).Children(func() {
-		entry.badge = ui.Slot().Size(20, 20).MarginSides(0, 7, 0, 0)
+		HitWith(id, label, tabOptions).Children(func() {
+		if !state.tabIconsHidden {
+			entry.badge = ui.Slot().Size(20, 20).MarginSides(0, 7, 0, 0)
+		}
 		if state.tabNumbers && entry.number != "" {
 			ui.Text(entry.number).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(foreground).LineHeight(20).Shrink(0).MarginSides(0, tabNumberGap, 0, 0)
 		}
-		ui.Text(label).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(foreground).LineHeight(20).Ellipsis()
-		ui.Spacer()
+		entry.title = ui.Text(label).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(foreground).LineHeight(20).Ellipsis()
+		entry.spacer = ui.Spacer()
 		if !active && !hovered {
 			ui.Slot().Size(20, 20)
 			return
@@ -393,16 +400,13 @@ func (state *State) declareDocumentTab() {
 	}
 	state.documentTabRect = bounds
 	d.ui.size = gfx.Size{Width: bounds.Width, Height: bounds.Height}
-	if canvas := ui.Canvas(); canvas != nil {
-		d.ui.scale = canvas.PixelScale()
-	}
 	if d.ui.highlighter == nil {
 		d.ui.highlighter = d.highlight
 	}
 	ui.Part(documentTabPart)
 	ui.Key(fmt.Sprintf("doc-%d", d.tabID))
 	ui.Column().Absolute().Left(bounds.X).Top(bounds.Y).Width(bounds.Width).Height(bounds.Height).
-		Clip().Background(state.Theme().Background).Children(func() {
+		Clip().Background(state.wallpaperSurface(state.Theme().Background)).Children(func() {
 		if d.note != nil {
 			d.declareNoteTabBody(bounds)
 			return
@@ -410,10 +414,7 @@ func (state *State) declareDocumentTab() {
 		d.declareEditBody(bounds, false)
 	})
 	if d.note == nil {
-		d.declareSaveMenu()
-		if d.confirm != "" {
-			d.declareConfirmation()
-		}
+		d.declareEditOverlays()
 	}
 }
 
@@ -424,7 +425,6 @@ func (state *State) paintDocumentTab(canvas *gfx.Canvas, bounds gfx.Rect) {
 	}
 	state.documentTabRect = bounds
 	d.ui.size = gfx.Size{Width: bounds.Width, Height: bounds.Height}
-	d.ui.scale = canvas.PixelScale()
 	canvas.Clip(bounds)
 	defer canvas.Unclip()
 	if d.note != nil {

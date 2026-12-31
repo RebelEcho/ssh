@@ -62,8 +62,10 @@ func (state *State) historyClearing() bool {
 func (state *State) resetHistorySuggestions() {
 	state.forgetCompletionHistory()
 	state.closeCompletionList()
-	state.history.entries = nil
-	state.history.ranked = nil
+	state.history.panel.entries = nil
+	state.history.panel.ranked = nil
+	state.history.panel.rankKey = ""
+	state.history.anchors = nil
 	for index := range state.sessions {
 		if t := state.sessions[index].term; t != nil {
 			t.recorder.Reset()
@@ -118,10 +120,10 @@ func (state *State) startHistoryClear(store *cmdhistory.Queue) {
 // Late reads are invalidated before applying a newly recorded command.
 func (state *State) historyChanged(key, command string, used time.Time) {
 	for _, peer := range state.historyPeers() {
-		peer.completion.generation++
 		if command == "" {
-			peer.history.ghost = nil
+			peer.forgetCompletionHistory()
 		} else {
+			peer.completion.generation++
 			peer.noteGhostCommand(key, command, used)
 		}
 		peer.closeCompletionList()

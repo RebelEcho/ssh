@@ -11,6 +11,7 @@ import (
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/style"
 	"motty/internal/ai/gate"
 	"motty/internal/ai/llm"
 	layoutcore "motty/internal/workspace"
@@ -21,11 +22,9 @@ func (state *State) aiWatchTarget(ctx context.Context, run *aiRun, done <-chan s
 	case <-ctx.Done():
 		return
 	case <-done:
-		state.aiPost(func(s *State) {
-			if s.ai.run == run {
-				s.ai.notice = s.messages.AIPanel.TargetUnavailable
-				s.aiCancelRun(run)
-			}
+		state.aiPostRun(run, func(s *State) {
+			s.ai.notice = s.messages.AIPanel.TargetUnavailable
+			s.aiCancelRun(run)
 		})
 	}
 }
@@ -119,6 +118,29 @@ func (state *State) aiTarget() gate.SessionInfo {
 	return gate.SessionInfo{}
 }
 
+// aiPersistentTarget is the assistant's target outside any temporary
+// detached-window context swap. Actions invoked from a detached panel window
+// (whose withDetachedContext temporarily substitutes activeSection and
+// activeSessionID) resolve against this target so @mentions match what sending
+// from the assistant composer will actually see once the swap unwinds.
+func (state *State) aiPersistentTarget() gate.SessionInfo {
+	if state.ai.targetSet {
+		return state.aiTarget()
+	}
+	activeSection := state.activeSection
+	sessionID := state.activeSessionID
+	if state.moduleWindows.detachedInput {
+		activeSection = state.moduleWindows.detachedMainSection
+		sessionID = state.moduleWindows.detachedMainSession
+	}
+	if activeSection == sectionTerminal {
+		if session, ok := state.sessionByIDPointer(sessionID); ok && session.term != nil {
+			return state.aiSessionInfo(session)
+		}
+	}
+	return gate.SessionInfo{}
+}
+
 func (state *State) aiTargetSession() (*Session, error) {
 	target := state.aiTarget()
 	if target.ID == "" {
@@ -134,7 +156,7 @@ func (state *State) aiTargetLabel(target gate.SessionInfo) string {
 	if target.Address == "" {
 		return target.Title
 	}
-	return target.Title + " · " + target.Address
+	return target.Title + " (" + target.Address + ")"
 }
 
 // aiConnectionLabel uses the current tab position for display. The pane
@@ -233,6 +255,12 @@ func (state *State) aiCallTargetLabel(call llm.ToolCall, run *aiRun) string {
 // aiForgetClosedSession updates the picker only. An in-flight request keeps
 // its original bindings, and a reopened connection must be selected anew.
 func (state *State) aiForgetClosedSession(id uint32) {
+	state.ai.eachConversation(func(c *aiConversation) {
+		state.ai.withConversation(c, func() { state.aiForgetTarget(id) })
+	})
+}
+
+func (state *State) aiForgetTarget(id uint32) {
 	ai := &state.ai
 	handle := sessionHandle(id)
 	ai.extras = slices.DeleteFunc(ai.extras, func(info gate.SessionInfo) bool { return info.ID == handle })
@@ -515,7 +543,7 @@ func (state *State) aiTargetOptions() []components.SelectItem {
 			status = m.TargetDisconnected
 		}
 		options = append(options, components.SelectItem{ID: hitAITargets.At(int(session.ID)),
-			Label: numberedAITarget(number, info.Title), Hint: state.aiTargetLabel(info) + " · " + status, Disabled: !info.Ready,
+			Label: numberedAITarget(number, info.Title), Hint: state.aiTargetLabel(info) + "\n" + status, Disabled: !info.Ready,
 			Selected: slices.Contains(selected, session.ID),
 			Icon:     state.hostIconArt(session.host.Icon, session.host.System, session.host.Protocol)})
 	}
@@ -528,8 +556,11 @@ func (state *State) aiTargetOptions() []components.SelectItem {
 				all = all && slices.Contains(selected, id)
 			}
 			label := fmt.Sprintf(m.TargetGroupFmt, state.tabLabel(tab), len(ids))
+			// The row elides a long workspace name; the hint keeps the whole
+			// text for the hover tooltip, as a connection row's hint does.
+			hint := numberedAITarget(number, label)
 			options = append(options, components.SelectItem{ID: hitAITargetTabs.At(int(tab.ID)),
-				Label: numberedAITarget(number, label), Selected: all, Icon: lucideIcons[iconTerminal]})
+				Label: hint, Hint: hint, Selected: all, Icon: lucideIcons[iconTerminal]})
 		}
 		panes := state.deck.Panes(tab.ID, scratch[:0])
 		for index, pane := range panes {
@@ -656,10 +687,21 @@ func aiTargetListWidth(canvas *gfx.Canvas, options []components.SelectItem, size
 	return min(max(widest+chrome, minimum), maximum)
 }
 
-func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
+// aiTargetSelectFrame is the window whose canvas paints the target selector.
+// window is the full window rect for popup placement and dismissal, area is
+// where an open list may be placed, and drawer says the assistant is a modal
+// drawer in the main window whose popup sits above the drawer layer in the
+// dialog focus scope.
+type aiTargetSelectFrame struct {
+	window gfx.Rect
+	area   gfx.Rect
+	drawer bool
+}
+
+func (state *State) paintAITargetSelect(canvas *gfx.Canvas, frame aiTargetSelectFrame, popups *popupMenus) {
 	panel, m := &state.ai.panel, state.messages.AIPanel
 	bounds := panel.targetBounds
-	if !state.aiPanelVisible() || bounds.Width <= 0 || state.modal != modalNone {
+	if !state.aiPanelVisible() || bounds.Width <= 0 || state.modalBlocksPanel() {
 		panel.targetOpen = false
 		return
 	}
@@ -684,21 +726,26 @@ func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
 		} else if state.ai.run != nil {
 			status = m.TargetLocked
 		}
-		hint = state.aiTargetLabel(target) + " · " + status
+		hint = state.aiTargetLabel(target) + "\n" + status
 		if more := state.aiExtraCount(); more > 0 {
 			more := " +" + strconv.Itoa(more)
 			moreWidth = canvas.TextWidthWeight(more, metrics.FontSizeS, gfx.WeightRegular)
 			suffix = more
-			hint = state.aiConversationTargetLabel(target, state.aiExtraTargets()...) + " · " + status
+			hint = state.aiConversationTargetLabel(target, state.aiExtraTargets()...) + "\n" + status
 		}
 		hint += "\n" + m.TargetHint
 	}
-	const targetChromeWidth = float32(66) // select text insets, leading icon and chevron
+	left, right := style.SelectContentInsets(metrics)
+	targetChromeWidth := left + right + components.SelectIconSpan
 	// The selector sits in the composer among pills that are one type step below
 	// the message text, so it is the select's chip step rather than a field.
 	size := metrics.FontSizeS
-	bounds.Width = min(bounds.Width, max(108, canvas.TextWidthWeight(value, size, gfx.WeightRegular)+moreWidth+targetChromeWidth))
-	value = panel.targetCaption(canvas, value, size, bounds.Width-targetChromeWidth-moreWidth) + suffix
+	needed := canvas.TextWidthWeight(value, size, gfx.WeightRegular) + moreWidth + targetChromeWidth
+	if needed > bounds.Width {
+		value = panel.targetCaption(canvas, value, size, bounds.Width-targetChromeWidth-moreWidth)
+	}
+	bounds.Width = min(bounds.Width, max(108, needed))
+	value += suffix
 	panel.targetBounds = bounds
 	var options []components.SelectItem
 	if panel.targetOpen {
@@ -707,10 +754,9 @@ func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
 	// The list opens below the selector, or above it with more room there, and
 	// is shortened to that room: the theme's popup rule, inside the window under
 	// its title bar.
-	area := gfx.Rect{Y: windowBarHeight, Width: state.viewport.Width, Height: max(state.viewport.Height-windowBarHeight, 0)}
 	content, _ := components.PlaceOverlay(bounds, gfx.Size{
 		Width: aiTargetListWidth(canvas, options, state.Theme().Metrics.FontSizeM), Height: float32(8 + len(options)*32),
-	}, area, components.OverlayPlacement{Side: components.OverlayBottom, Align: components.OverlayAlignStart, SideOffset: 4, Margin: 8, Fit: true})
+	}, frame.area, components.OverlayPlacement{Side: components.OverlayBottom, Align: components.OverlayAlignStart, SideOffset: 4, Margin: 8, Fit: true})
 	// A narrow panel is a modal drawer. Its trigger must remain in that focus
 	// scope even though the menu is painted outside the body's clip. The trigger
 	// belongs to the drawer's layer, below dialogs and overlay menus, so an open
@@ -721,7 +767,7 @@ func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
 	// dialog. Lowering it to drawerLayer to fix the bleed would move the problem
 	// to the list instead of solving it.
 	layer := popupLayer
-	if !state.aiDocked(state.deck.ActiveWorkspace(), state.viewport) {
+	if frame.drawer {
 		layer = dialogLayer + 1
 		canvas.PushFocusScope(dialogScope)
 		defer canvas.PopFocusScope()
@@ -734,11 +780,11 @@ func (state *State) paintAITargetSelect(canvas *gfx.Canvas) {
 		TriggerID: hitAITarget, Label: m.Target, Value: value, Hint: hint, Open: panel.targetOpen,
 		Size: components.SelectSizeXSmall, Icon: icon,
 		Disabled: state.ai.run != nil, Content: content, Layer: layer,
-		DismissID: hitAITargetDismiss, Scope: hitAITarget, Viewport: state.windowRect(), Scroll: state.selectScroll(panel.targetOpen, hitAITargetDismiss),
+		DismissID: hitAITargetDismiss, Scope: hitAITarget, Viewport: frame.window, Scroll: popups.selectScroll(panel.targetOpen, hitAITargetDismiss),
 	})
 	defer control.End()
 	if panel.targetOpen {
-		state.menuPlaced(control.ContentBounds())
+		popups.placed(control.ContentBounds())
 	}
 	for _, option := range options {
 		control.AddItem(option)

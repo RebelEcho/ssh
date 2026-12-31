@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/vivaui/viva/gfx"
+	"motty/internal/desktop/rdp"
 	"motty/internal/sshconn"
 )
 
@@ -55,10 +56,20 @@ func reconnectDelay(attempt int) time.Duration {
 }
 
 func reconnectTerminalError(err error) bool {
-	return errors.Is(err, sshconn.ErrCanceled) ||
+	_, needsRelayApproval := errors.AsType[relayApprovalError](err)
+	return needsRelayApproval || errors.Is(err, sshconn.ErrCanceled) ||
 		errors.Is(err, sshconn.ErrAuthFailed) ||
 		errors.Is(err, sshconn.ErrHostKeyChanged) ||
-		errors.Is(err, sshconn.ErrHostKeyRejected)
+		errors.Is(err, sshconn.ErrHostKeyRejected) ||
+		// A server that ended the session on purpose handed it to someone
+		// else (or ended it): redialing would take it back or fight the
+		// server's decision.
+		errors.Is(err, rdp.ErrSessionEnded) ||
+		// A redirection partway through a session ended it on the refused
+		// password the user gave the account it named: redialing repeats the
+		// refusal, each one counting toward locking the account out. A move to
+		// an account with no password sent is redialed: the redial asks for it.
+		errors.Is(err, rdp.ErrAuthFailed)
 }
 
 // Count brief connections as part of the same retry sequence. Otherwise a
@@ -122,7 +133,7 @@ func (state *State) queueReconnect(session *Session) bool {
 }
 
 func (state *State) updateReconnect(session *Session, status sshconn.Status) {
-	if !session.redialable() && (status.Phase == sshconn.PhaseClosed || status.Phase == sshconn.PhaseFailed) {
+	if (session.host.PromptUsername || !session.redialable()) && (status.Phase == sshconn.PhaseClosed || status.Phase == sshconn.PhaseFailed) {
 		session.established = false
 		state.cancelReconnect(session)
 		return
@@ -277,6 +288,10 @@ func (state *State) setReconnectPolicy(policy reconnectPolicy) bool {
 }
 
 func (state *State) applySessionReconnectPolicy(session *Session, policy reconnectPolicy) {
+	if session.muxRestoring {
+		// Startup restore uses the same timer, but is governed by its own setting.
+		return
+	}
 	if policy == reconnectOff {
 		state.cancelReconnect(session)
 		return

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -25,9 +26,12 @@ type Runner interface {
 var (
 	// ErrUnsupported means the server's ps does not understand the options used.
 	ErrUnsupported = errors.New("remotetools: this server's ps is not supported")
-	// ErrNoContainerRuntime means the server has neither Docker, Podman nor
-	// nerdctl (containerd).
-	ErrNoContainerRuntime = errors.New("remotetools: neither docker, podman nor nerdctl is installed")
+	// ErrNoContainerRuntime means the server has neither Docker, Podman,
+	// nerdctl (containerd) nor crictl (containerd CRI or CRI-O).
+	ErrNoContainerRuntime = errors.New("remotetools: neither docker, podman, nerdctl nor crictl is installed")
+	// ErrEngineUnsupported means the engine has no API for the operation,
+	// as CRI has no volume, network or Compose management.
+	ErrEngineUnsupported = errors.New("remotetools: this container engine does not support the operation")
 	// ErrContainerPermission means the engine is installed but its socket
 	// refuses the login user, which a privileged run can get past.
 	ErrContainerPermission = errors.New("remotetools: permission denied by the container engine")
@@ -122,14 +126,17 @@ func processCommand(key SortKey) string {
 	}
 	// Older procps treats commas after pid= as part of its header, leaving only
 	// the PID column. Separate -o options keep every column and suppress headers.
-	return "LC_ALL=C " + collectorMarker + " -o pmem= -o etime= -o args= 2>&1 | LC_ALL=C sort -k" + column + "," + column + "nr | head -n " +
+	return psTextLocale + collectorMarker + " -o pmem= -o etime= -o args= 2>&1 | LC_ALL=C sort -k" + column + "," + column + "nr | head -n " +
 		strconv.Itoa(maxProcesses+8) + " | cut -c1-" + strconv.Itoa(maxCommand+60)
 }
 
 // ownPipeline reports whether a command line is the listing's own: the shell
 // that runs it and the stages of its pipe would otherwise head the list.
+// The locale setup is longer than the short listing's command limit, so the
+// ps marker can be cut off; the locale loop variable is matched as well.
 func ownPipeline(command string) bool {
-	return strings.Contains(command, collectorMarker) ||
+	return strings.Contains(command, "_motty_ps_locale") ||
+		strings.Contains(command, collectorMarker) ||
 		strings.Contains(command, "ps -e -o pid= -o ppid= -o user= -o state=") ||
 		strings.Contains(command, "/bin/ps -A -o pid= -o user= -o pcpu=") ||
 		strings.Contains(command, "/bin/ps -A -o pid= -o ppid= -o user= -o state=") ||
@@ -299,7 +306,7 @@ const nerdctlContainerCommand = `docker ps -a --format '{{.ID}}|{{.Names}}|{{.Im
 
 // Containers lists every container, running ones first.
 func Containers(ctx context.Context, runner Runner) ([]Container, error) {
-	if runtime, known := runnerRuntime(runner); known && runtime == RuntimeContainerd {
+	if runtime, known := runnerRuntime(runner); known && runtime.usesNerdctl() {
 		return nerdctlContainers(ctx, runner)
 	}
 	output, err := runner.RunCommand(ctx, containerCommand, maxOutput)
@@ -356,6 +363,18 @@ func nerdctlContainers(ctx context.Context, runner Runner) ([]Container, error) 
 	return parseNerdctlContainers(output)
 }
 
+// nerdctlPodSandboxName reports whether nerdctl's k8s://namespace/pod name
+// belongs to a Kubernetes pod sandbox. The sandbox is the infrastructure
+// container for a pod, not one of its workloads, so it is left out of the list.
+func nerdctlPodSandboxName(name string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(name), "k8s://")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) == 2 && parts[0] != "" && parts[1] != ""
+}
+
 // parseNerdctlContainers reads the eight columns nerdctlContainerCommand
 // prints. Docker's "{{.Networks}}" is a comma-separated list; nerdctl keeps the
 // same names as a JSON array in its own label.
@@ -369,6 +388,9 @@ func parseNerdctlContainers(output []byte) ([]Container, error) {
 		parts := strings.SplitN(line, "|", 8)
 		if len(parts) != 8 || !validName(parts[0]) {
 			return nil, &Failure{Message: line, Err: ErrMalformed}
+		}
+		if nerdctlPodSandboxName(parts[1]) {
+			continue
 		}
 		c := Container{
 			ID:             parts[0],
@@ -443,6 +465,9 @@ func parseLegacyContainers(output []byte) ([]Container, error) {
 		parts := strings.SplitN(line, "|", 4)
 		if len(parts) != 4 || !validName(parts[0]) {
 			return nil, &Failure{Message: line, Err: ErrMalformed}
+		}
+		if nerdctlPodSandboxName(parts[1]) {
+			continue
 		}
 		list = append(list, Container{ID: parts[0], Name: parts[1], Image: parts[2], State: stateFromStatus(parts[3]), Status: parts[3]})
 		if len(list) == maxItems {
@@ -625,7 +650,7 @@ func LogsCommand(runtime Runtime, id string) (string, bool) {
 	if !validName(id) {
 		return "", false
 	}
-	return runtime.CLI() + " logs -f --tail 200 " + id, true
+	return runtime.Command() + " logs -f --tail 200 " + id, true
 }
 
 // resolveContainerID validates id and expands a short container ID to its full
@@ -711,6 +736,75 @@ func parseProbedUTF8Locale(output []byte) string {
 	return ""
 }
 
+// resolvedEngineProgram returns the resolved non-Windows engine executable
+// carried by runner (such as /usr/local/bin/docker), ignoring unresolved runners.
+func resolvedEngineProgram(runner Runner) (string, bool) {
+	switch r := runner.(type) {
+	case *engineRunner:
+		if r.system == "windows" || r.program == "" {
+			return "", false
+		}
+		return r.program, true
+	case *contextRunner:
+		return resolvedEngineProgram(r.Runner)
+	default:
+		return "", false
+	}
+}
+
+func engineCommandForRunner(runner Runner, runtime Runtime) string {
+	if program, ok := resolvedEngineProgram(runner); ok && validContainerProgram(program) {
+		if runtime == RuntimeContainerdK8s && path.Base(program) == "nerdctl" {
+			return program + " --namespace k8s.io"
+		}
+		return program
+	}
+	return runtime.Command()
+}
+
+// engineArgvForRunner returns the executable and leading flags needed to invoke
+// runner's container engine directly without a host shell. Unlike
+// engineCommandForRunner, it preserves resolved absolute Windows paths (which
+// may contain spaces or live outside PATH) and any active Docker context.
+func engineArgvForRunner(runner Runner, runtime Runtime) []string {
+	if program, _, dockerContext, ok := ResolvedEngine(runner); ok && program != "" {
+		argv := []string{program}
+		if runtime == RuntimeContainerdK8s && path.Base(strings.ReplaceAll(program, "\\", "/")) == "nerdctl" {
+			argv = append(argv, "--namespace", "k8s.io")
+		}
+		if runtime == RuntimeDocker && dockerContext != "" && validName(dockerContext) {
+			argv = append(argv, "--context", dockerContext)
+		}
+		return argv
+	}
+	argv := strings.Fields(runtime.Command())
+	if runtime == RuntimeDocker {
+		if _, _, dockerContext, _ := ResolvedEngine(runner); dockerContext != "" && validName(dockerContext) {
+			argv = append(argv, "--context", dockerContext)
+		}
+	}
+	return argv
+}
+
+func containerShellExecArgs(engineArgv []string, runtime Runtime, id, shell, utf8Locale string) []string {
+	args := make([]string, 0, len(engineArgv)+12)
+	args = append(args, engineArgv...)
+	args = append(args, "exec", "-it")
+	if runtime.IsCRI() {
+		args = append(args, id)
+		if utf8Locale != "" {
+			args = append(args, "env", "LANG="+utf8Locale, "LC_CTYPE="+utf8Locale, "LC_ALL=")
+		}
+	} else {
+		if utf8Locale != "" {
+			args = append(args, "-e", "LANG="+utf8Locale, "-e", "LC_CTYPE="+utf8Locale, "-e", "LC_ALL=")
+		}
+		args = append(args, id)
+	}
+	args = append(args, shell, "-c", "stty iutf8 2>/dev/null; exec "+shell)
+	return args
+}
+
 // containerShellExecCommand builds the interactive container exec command:
 //  1. When the container lacks a UTF-8 locale, passes -e LANG=<loc> -e LC_CTYPE=<loc>
 //     -e LC_ALL= so a container's LC_ALL=C or LC_CTYPE=C cannot override LANG.
@@ -718,18 +812,36 @@ func parseProbedUTF8Locale(output []byte) string {
 //     errors if stty is absent) before exec'ing the target shell, because docker
 //     exec allocates an inner PTY that does not inherit IUTF8 from the outer sshd PTY.
 func containerShellExecCommand(runtime Runtime, id, shell, utf8Locale string) string {
+	return containerShellExecCommandWith(runtime.Command(), runtime, id, shell, utf8Locale)
+}
+
+func containerShellExecCommandWith(engineCommand string, runtime Runtime, id, shell, utf8Locale string) string {
 	var b strings.Builder
-	b.WriteString(runtime.CLI())
+	b.WriteString(engineCommand)
 	b.WriteString(" exec -it ")
-	if utf8Locale != "" {
-		b.WriteString("-e LANG=")
-		b.WriteString(utf8Locale)
-		b.WriteString(" -e LC_CTYPE=")
-		b.WriteString(utf8Locale)
-		b.WriteString(" -e LC_ALL= ")
+	if runtime.IsCRI() {
+		b.WriteString(id)
+		b.WriteByte(' ')
+		// CRI's ExecRequest has no environment field; set the locale through
+		// env inside the container instead of Docker's -e flags.
+		if utf8Locale != "" {
+			b.WriteString("env LANG=")
+			b.WriteString(utf8Locale)
+			b.WriteString(" LC_CTYPE=")
+			b.WriteString(utf8Locale)
+			b.WriteString(" LC_ALL= ")
+		}
+	} else {
+		if utf8Locale != "" {
+			b.WriteString("-e LANG=")
+			b.WriteString(utf8Locale)
+			b.WriteString(" -e LC_CTYPE=")
+			b.WriteString(utf8Locale)
+			b.WriteString(" -e LC_ALL= ")
+		}
+		b.WriteString(id)
+		b.WriteByte(' ')
 	}
-	b.WriteString(id)
-	b.WriteByte(' ')
 	b.WriteString(shell)
 	b.WriteString(" -c 'stty iutf8 2>/dev/null; exec ")
 	b.WriteString(shell)
@@ -737,45 +849,64 @@ func containerShellExecCommand(runtime Runtime, id, shell, utf8Locale string) st
 	return b.String()
 }
 
-func probeContainerShell(ctx context.Context, runner Runner, runtime Runtime, id string, shells []string) (string, error) {
+func probeContainerShell(ctx context.Context, runner Runner, runtime Runtime, id string, shells []string) (string, []string, error) {
 	id, err := resolveContainerID(ctx, runner, id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	engineCommand := engineCommandForRunner(runner, runtime)
+	engineArgv := engineArgvForRunner(runner, runtime)
 	for _, shell := range shells {
 		output, err := runner.RunCommand(ctx, "docker exec "+id+" "+shell+" -c '"+containerLocaleProbeScript+"' 2>&1", maxOutput)
 		if err == nil {
-			return containerShellExecCommand(runtime, id, shell, parseProbedUTF8Locale(output)), nil
+			locale := parseProbedUTF8Locale(output)
+			return containerShellExecCommandWith(engineCommand, runtime, id, shell, locale),
+				containerShellExecArgs(engineArgv, runtime, id, shell, locale),
+				nil
 		}
 		if missingShellMessage(shell, output) {
 			continue
 		}
 		if line, _, found := strings.Cut(strings.TrimSpace(string(output)), "\n"); found {
-			return "", &Failure{Message: line, Err: err}
+			return "", nil, &Failure{Message: line, Err: err}
 		} else if line != "" {
-			return "", &Failure{Message: line, Err: err}
+			return "", nil, &Failure{Message: line, Err: err}
 		}
-		return "", err
+		return "", nil, err
 	}
-	return "", ErrNoShell
+	return "", nil, ErrNoShell
 }
 
 // ShellCommand probes a fixed set of shells before opening a PTY, preferring
 // bash for full line editing and falling back to sh and ash. A shell's later
 // exit status belongs to the user and never triggers another candidate.
 func ShellCommand(ctx context.Context, runner Runner, runtime Runtime, id string) (string, error) {
+	cmd, _, err := ShellCommandArgv(ctx, runner, runtime, id)
+	return cmd, err
+}
+
+// ShellCommandArgv is like ShellCommand and also returns the direct executable
+// and argument vector for launching without a host shell.
+func ShellCommandArgv(ctx context.Context, runner Runner, runtime Runtime, id string) (string, []string, error) {
 	return probeContainerShell(ctx, runner, runtime, id, []string{"bash", "sh", "ash"})
 }
 
 // ShellCommandPrefer tries preferred first and falls back to the standard
 // container shells (bash, sh, ash) if preferred is not installed.
 func ShellCommandPrefer(ctx context.Context, runner Runner, runtime Runtime, id, preferred string) (string, error) {
+	cmd, _, err := ShellCommandPreferArgv(ctx, runner, runtime, id, preferred)
+	return cmd, err
+}
+
+// ShellCommandPreferArgv is like ShellCommandPrefer and also returns the direct
+// executable and argument vector.
+func ShellCommandPreferArgv(ctx context.Context, runner Runner, runtime Runtime, id, preferred string) (string, []string, error) {
 	preferred = strings.TrimSpace(preferred)
 	if preferred == "" {
-		return ShellCommand(ctx, runner, runtime, id)
+		return ShellCommandArgv(ctx, runner, runtime, id)
 	}
 	if !validPlainShellToken(preferred) {
-		return "", fmt.Errorf("remotetools: %q is not a valid shell name", preferred)
+		return "", nil, fmt.Errorf("remotetools: %q is not a valid shell name", preferred)
 	}
 	candidates := make([]string, 0, 4)
 	candidates = append(candidates, preferred)
@@ -790,9 +921,16 @@ func ShellCommandPrefer(ctx context.Context, runner Runner, runtime Runtime, id,
 // ShellCommandWith probes a specific shell inside the container before opening
 // a PTY, returning ErrNoShell if that shell is not installed.
 func ShellCommandWith(ctx context.Context, runner Runner, runtime Runtime, id, shell string) (string, error) {
+	cmd, _, err := ShellCommandWithArgv(ctx, runner, runtime, id, shell)
+	return cmd, err
+}
+
+// ShellCommandWithArgv is like ShellCommandWith and also returns the direct
+// executable and argument vector.
+func ShellCommandWithArgv(ctx context.Context, runner Runner, runtime Runtime, id, shell string) (string, []string, error) {
 	shell = strings.TrimSpace(shell)
 	if shell == "" || !validPlainShellToken(shell) {
-		return "", fmt.Errorf("remotetools: %q is not a valid shell name", shell)
+		return "", nil, fmt.Errorf("remotetools: %q is not a valid shell name", shell)
 	}
 	return probeContainerShell(ctx, runner, runtime, id, []string{shell})
 }
@@ -906,17 +1044,29 @@ func formatShellArg(arg string) string {
 // user-specified command. Each parsed argument is safely quoted so host shell
 // metacharacters cannot execute outside the container.
 func CustomShellCommand(ctx context.Context, runner Runner, runtime Runtime, id, command string) (string, error) {
+	cmd, _, err := CustomShellCommandArgv(ctx, runner, runtime, id, command)
+	return cmd, err
+}
+
+// CustomShellCommandArgv is like CustomShellCommand and also returns the direct
+// executable and unquoted argument vector for launching without a host shell.
+func CustomShellCommandArgv(ctx context.Context, runner Runner, runtime Runtime, id, command string) (string, []string, error) {
 	args, ok := ParseCustomShellCommand(command)
 	if !ok {
-		return "", fmt.Errorf("remotetools: invalid container command")
+		return "", nil, fmt.Errorf("remotetools: invalid container command")
 	}
 	id, err := resolveContainerID(ctx, runner, id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	quoted := make([]string, len(args))
 	for i, arg := range args {
 		quoted[i] = formatShellArg(arg)
 	}
-	return runtime.CLI() + " exec -it " + id + " " + strings.Join(quoted, " "), nil
+	engineArgv := engineArgvForRunner(runner, runtime)
+	argv := make([]string, 0, len(engineArgv)+3+len(args))
+	argv = append(argv, engineArgv...)
+	argv = append(argv, "exec", "-it", id)
+	argv = append(argv, args...)
+	return engineCommandForRunner(runner, runtime) + " exec -it " + id + " " + strings.Join(quoted, " "), argv, nil
 }

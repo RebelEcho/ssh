@@ -30,19 +30,22 @@ var (
 
 // builtinHostTag is a tag the host form suggests before any host has one.
 type builtinHostTag struct {
-	key                     string
-	simplified, traditional string
+	key                              string
+	simplified, traditional, russian string
 }
 
 var builtinHostTags = [...]builtinHostTag{
-	{key: "dev", simplified: "开发", traditional: "開發"},
-	{key: "test", simplified: "测试", traditional: "測試"},
-	{key: "prod", simplified: "生产", traditional: "生產"},
+	{key: "dev", simplified: "开发", traditional: "開發", russian: "Разработка"},
+	{key: "test", simplified: "测试", traditional: "測試", russian: "Тестирование"},
+	{key: "prod", simplified: "生产", traditional: "生產", russian: "Продакшен"},
 }
 
 func (tag builtinHostTag) name(language i18n.Language) string {
-	if language == i18n.TraditionalChinese {
+	switch language {
+	case i18n.TraditionalChinese:
 		return tag.traditional
+	case i18n.Russian:
+		return tag.russian
 	}
 	return tag.simplified
 }
@@ -298,25 +301,37 @@ func (state *State) declareHostTagRows(page *settingsPage) {
 	m := state.messages.HostTags
 	entries := state.hostTagInventory()
 	page.group("", func() {
+		// The tags are the user's own names, not settings to find; a tag
+		// named like a setting must not take that setting's search ring.
+		page.unanchored = true
 		for index, entry := range entries {
 			uses := m.UsedByNone
 			if entry.hosts > 0 {
 				uses = fmt.Sprintf(m.UsedByFmt, entry.hosts)
 			}
 			if entry.builtin != "" {
-				uses = m.BuiltIn + " · " + uses
+				uses = m.BuiltIn + " (" + uses + ")"
 			}
 			page.actionRow(entry.name, uses, false,
 				components.ButtonAction{ID: hitHostTagRenameList.At(index), Label: m.Rename, Variant: components.ButtonDefault},
 				components.ButtonAction{ID: hitHostTagDeleteList.At(index), Label: m.Delete, Variant: components.ButtonDefault})
 		}
+		page.unanchored = false
 		// The way to a tag no host has yet. With nothing listed, the row also
 		// says so; the tags the hosts have are edited on the hosts.
 		label := ""
 		if len(entries) == 0 {
 			label = m.Empty
 		}
+		// The search finds the row by its button when the row has no words.
+		page.anchorAs = m.Add
 		page.actionRow(label, "", false,
 			components.ButtonAction{ID: hitHostTagAddHits, Label: m.Add, Variant: components.ButtonDefault})
+		page.anchorAs = ""
 	})
+}
+
+// anyHostTagged reports whether a host carries a tag, without parsing them.
+func (state *State) anyHostTagged() bool {
+	return slices.ContainsFunc(state.hosts, func(host Host) bool { return strings.TrimSpace(host.Tags) != "" })
 }

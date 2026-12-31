@@ -2,11 +2,11 @@
 // SSH client into neutral entries. It never touches the window or saved state;
 // the workbench decides what to keep and how it is stored.
 //
-// Two formats are understood: Motty's own snippets JSON (format
-// "motty-snippets") and the snippet export of Netcatty (kind
-// "netcatty.snippets", versions 1 to 3), plus a bare JSON array of snippet
-// objects using either set of field names. A plain text file can also be read
-// as commands written one per line.
+// Motty's own snippets JSON (format "motty-snippets"), the snippet export of
+// Netcatty (kind "netcatty.snippets", versions 1 to 3), a bare JSON array of
+// snippet objects using either set of field names, and Xshell quick-command
+// sets (.qblx and .qbl) can be read here. A plain text file can also be read as
+// commands written one per line.
 package snippetimport
 
 import (
@@ -38,13 +38,17 @@ var (
 
 // Entry is one imported quick command before Motty cleans and deduplicates it.
 type Entry struct {
-	Name     string
-	Command  string
-	Group    string
-	Run      bool
-	Lines    bool
-	Shortcut string // portable chord text, "" when none
-	Icon     string
+	Name       string
+	Command    string
+	Note       string
+	Group      string
+	Run        bool
+	Background bool
+	Lines      bool
+	NoBarHint  bool
+	BoundHost  string
+	Shortcut   string // portable chord text, "" when none
+	Icon       string
 }
 
 // Result is what a file held: the entries to import and how many items in the
@@ -62,13 +66,17 @@ type envelope struct {
 }
 
 type rawItem struct {
-	Name     *string `json:"name"`
-	Command  *string `json:"command"`
-	Group    *string `json:"group"`
-	Run      *bool   `json:"run"`
-	Lines    *bool   `json:"lines"`
-	Shortcut *string `json:"shortcut"`
-	Icon     *string `json:"icon"`
+	Name       *string `json:"name"`
+	Command    *string `json:"command"`
+	Note       string  `json:"note"`
+	Group      *string `json:"group"`
+	Run        *bool   `json:"run"`
+	Background *bool   `json:"background"`
+	Lines      *bool   `json:"lines"`
+	BoundHost  string  `json:"bound_host,omitempty"`
+	NoBarHint  bool    `json:"no_bar_hint"`
+	Shortcut   *string `json:"shortcut"`
+	Icon       *string `json:"icon"`
 
 	Label            *string `json:"label"`
 	Package          *string `json:"package"`
@@ -152,8 +160,9 @@ func (result *Result) add(raw json.RawMessage, motty bool) {
 		result.Skipped++
 		return
 	}
-	entry := Entry{Command: command, Run: true}
+	entry := Entry{Command: command, Note: item.Note, Run: true, NoBarHint: item.NoBarHint}
 	if motty {
+		entry.BoundHost = item.BoundHost
 		if item.Name != nil {
 			entry.Name = *item.Name
 		}
@@ -162,6 +171,9 @@ func (result *Result) add(raw json.RawMessage, motty bool) {
 		}
 		if item.Run != nil {
 			entry.Run = *item.Run
+		}
+		if item.Background != nil {
+			entry.Background = *item.Background
 		}
 		if item.Lines != nil {
 			entry.Lines = *item.Lines

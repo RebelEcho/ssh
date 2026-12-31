@@ -38,6 +38,10 @@ type sftpInlineRename struct {
 }
 
 func (state *State) beginSFTPRename(view *sftpView) bool {
+	return state.beginSFTPRenameNow(view)
+}
+
+func (state *State) beginSFTPRenameNow(view *sftpView) bool {
 	folder, busy := &view.sftpFolder, view.busy
 	if view.local {
 		folder, busy = &view.lfolder, view.localBusy
@@ -45,7 +49,7 @@ func (state *State) beginSFTPRename(view *sftpView) bool {
 		return false
 	}
 	if view.rename != nil || busy || view.compressionProtectsSelection(view.local) || folder.path == "" || folder.searching() ||
-		view.dialog != sftpDialogNone || view.editPath != "" {
+		view.dialog != sftpDialogNone {
 		return false
 	}
 	if w := view.detached; w != nil {
@@ -248,6 +252,10 @@ func (state *State) sftpRenameKey(view *sftpView, event gfx.KeyEvent) gfx.EventR
 // queue leave the draft available for correction. Only a server result can
 // announce a successful remote rename; a local one is done here and now.
 func (state *State) submitSFTPRename(view *sftpView, edit *sftpInlineRename) bool {
+	return state.submitSFTPRenameNow(view, edit)
+}
+
+func (state *State) submitSFTPRenameNow(view *sftpView, edit *sftpInlineRename) bool {
 	name := edit.editor.String()
 	var folder *sftpFolder
 	if edit.local {
@@ -286,7 +294,7 @@ func (state *State) submitSFTPRename(view *sftpView, edit *sftpInlineRename) boo
 	view.busy, view.operation = true, sftpclient.OperationRename
 	view.keepRenameSelection = edit.keepSelection
 	view.moveAfterRename = false
-	view.status = fmt.Sprintf(state.messages.SFTPRenamingFmt, folder.displayFilename(edit.original))
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPRenamingFmt, folder.displayFilename(edit.original))}
 	view.errorText = ""
 	return true
 }

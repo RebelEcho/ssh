@@ -10,6 +10,7 @@ import (
 
 	"motty/internal/autofill"
 	"motty/internal/otp"
+	"motty/internal/sshconn"
 	"motty/internal/vault"
 
 	"github.com/vivaui/viva/components"
@@ -41,6 +42,8 @@ var (
 	hitAutofillPassword     = tree.ID(autofillHits, "autofill-send-password")
 	hitAutofillOTP          = tree.ID(autofillHits, "autofill-send-otp")
 	hitAutofillText         = tree.ID(autofillHits, "autofill-send-text")
+	hitAutofillWaitForTOTP  = tree.ID(autofillHits, "autofill-wait-totp")
+	hitCancelTOTPWait       = tree.Sub(autofillHits, tree.Name("cancel-totp-wait"))
 	hitAutofillEnter        = tree.ID(autofillHits, "autofill-enter")
 	hitAutofillSkipConfirm  = tree.ID(autofillHits, "autofill-skip-confirm")
 	hitAutofillSubmit       = tree.ID(autofillHits, "autofill-submit")
@@ -72,6 +75,8 @@ type autofillUI struct {
 	send                        autofill.Send
 	enter                       bool
 	skipConfirm                 bool
+	waitForTOTP                 bool
+	totp                        totpWindows
 	dialogError                 string
 	dialogErrorSelection        ui.TextSelectionState // what the user selected of dialogError, to copy it
 	// The dialog's fields are page fields: a row and a text for each, the text bound to the
@@ -95,14 +100,26 @@ var autofillSendKinds = [...]struct {
 
 // autofillAsk is a rule waiting for the user's word before it answers.
 type autofillAsk struct {
-	sessionID uint32
-	rule      *autofill.Rule
-	line      string
+	sessionID    uint32
+	shell        Shell
+	endpoint     sshconn.Endpoint
+	row, version uint64
+	inputSeq     uint64
+	exec         *aiExec
+	rule         *autofill.Rule
+	line         string
 }
 
 func autofillSecretName(rule *autofill.Rule) string { return "autofill:" + rule.ID }
 
 func (state *State) refreshAutofillArmed() {
+	for i := range state.sessions {
+		session := &state.sessions[i]
+		if t := session.term; t != nil && t.totpWait != nil && state.currentTOTPRule(session, t.totpWait.rule) == nil {
+			t.cancelTOTPWait()
+			state.status = state.messages.Autofill.StatusTOTPCanceled
+		}
+	}
 	state.autofillRules.armed = false
 	for _, rule := range state.autofillRules.rules {
 		if rule.Enabled {
@@ -117,6 +134,10 @@ func (state *State) refreshAutofillArmed() {
 // scanAutofill looks at the line under the cursor once the shell has gone quiet.
 func (state *State) scanAutofill(session *Session) {
 	t := session.term
+	if t.telnetLogin != nil || t.telnetLoginHandled {
+		t.autofill.Skip()
+		return
+	}
 	wait, pending := t.autofill.Pending(state.now())
 	if !pending || wait > 0 {
 		return
@@ -140,6 +161,11 @@ func (state *State) scanAutofill(session *Session) {
 		state.scanPasswordAssist(session, line)
 		return
 	}
+	// A gateway may start directly at the asset menu. Protect the pending
+	// login command even while the user is deciding whether to answer.
+	if t.login.hasNext() {
+		t.login.autofillPrompt = rule
+	}
 	if rule.SkipConfirm || t.autofill.Allowed(rule.ApprovalKey()) {
 		t.autofill.Fired(rule.ID, line)
 		state.sendAutofill(session, rule)
@@ -150,7 +176,11 @@ func (state *State) scanAutofill(session *Session) {
 		return
 	}
 	t.autofill.Fired(rule.ID, line)
-	state.autofillRules.ask = autofillAsk{sessionID: session.ID, rule: rule, line: line}
+	row, version := screen.LiveCursorStamp()
+	state.autofillRules.ask = autofillAsk{
+		sessionID: session.ID, shell: t.shell, endpoint: session.endpoint,
+		row: row, version: version, inputSeq: t.execInputSeq, exec: t.exec, rule: rule, line: line,
+	}
 	state.modal = modalAutofillConfirm
 	state.modalSession = session.ID
 }
@@ -193,7 +223,7 @@ func (state *State) requestAutofillFrames(canvas *gfx.Canvas) {
 	for index := range state.sessions {
 		session := &state.sessions[index]
 		t := session.term
-		if t == nil || t.shell == nil || t.ended {
+		if t == nil || t.shell == nil || t.ended || t.expectGuard || t.telnetLogin != nil || t.telnetLoginHandled {
 			continue
 		}
 		// Only request a frame when a saved password could be offered.
@@ -218,18 +248,58 @@ func (state *State) passwordAssistWantsFrame(session *Session) bool {
 		t.passwordHint != "" && session.endpoint.Host != "" && state.secrets.vault != nil && state.secrets.vault.Len() > 0)
 }
 
+// Reloading settings rebuilds the rules. Approval follows the same compiled
+// action, including its scope, even if the display name changed.
+func (state *State) currentAutofillRule(session *Session, original *autofill.Rule) *autofill.Rule {
+	for _, rule := range state.autofillRules.rules {
+		if rule.Enabled && rule.ID == original.ID && rule.ApprovalKey() == original.ApprovalKey() &&
+			rule.AppliesTo(session.host.Label, session.host.Group) {
+			return rule
+		}
+	}
+	return nil
+}
+
+// A reconnect or a later prompt can display exactly the same text.
+func (ask autofillAsk) stillAtPrompt(session *Session) bool {
+	t := session.term
+	if t == nil || t.screen == nil || t.shell == nil || t.shell != ask.shell || t.ended ||
+		session.disconnected || session.endpoint != ask.endpoint {
+		return false
+	}
+	if t.execInputSeq != ask.inputSeq || t.autofill.HasInput() || t.preedit.Composing || t.injection.holding() ||
+		t.expectGuard || t.telnetLogin != nil || t.telnetLoginHandled {
+		return false
+	}
+	if t.transferHoldsInput || session.transfer.ownsRead || session.transferBusy() {
+		return false
+	}
+	// An interrupt ends the watched command without advancing execInputSeq.
+	// A past interruption must not block a later, unrelated prompt.
+	if t.exec != ask.exec || len(t.rx) != 0 || t.screen.Modes().AltScreen || t.scrolledBack() {
+		return false
+	}
+	select {
+	case <-t.shell.Done():
+		return false
+	default:
+	}
+	row, version := t.screen.LiveCursorStamp()
+	y := t.screen.Cursor().Y
+	_, rows := t.screen.Size()
+	return row == ask.row && version == ask.version && y >= 0 && y < rows && t.screen.RowText(y) == ask.line
+}
+
 func (state *State) clickAutofillConfirm(id gfx.ID) {
 	ask := state.autofillRules.ask
 	switch id {
 	case hitAutofillAllow:
 		session, ok := state.sessionByIDPointer(ask.sessionID)
 		state.closeModal()
-		if ok && session.term != nil && session.term.shell != nil && session.term.screen != nil {
-			// The prompt may be gone by now: only the same line is answered.
-			cursor := session.term.screen.Cursor()
-			if cursor.Y >= 0 && session.term.screen.RowText(cursor.Y) == ask.line && !session.term.screen.Modes().AltScreen {
-				session.term.autofill.Allow(ask.rule.ApprovalKey())
-				state.sendAutofill(session, ask.rule)
+		if ok && ask.rule != nil && !state.appAccessBlocked() && ask.stillAtPrompt(session) {
+			if rule := state.currentAutofillRule(session, ask.rule); rule != nil {
+				session.term.autofill.Allow(rule.ApprovalKey())
+				state.sendAutofill(session, rule)
 			}
 		}
 	case hitAutofillDeny, hitAutofillConfirmClose, hitAutofillConfirmAway:
@@ -258,7 +328,16 @@ func (state *State) sendAutofill(session *Session, rule *autofill.Rule) {
 		if session.endpoint.Host == "" {
 			result = vaultMissing
 		} else {
-			value, result = state.takeOTP(session)
+			var secret otp.Secret
+			secret, result = state.autofillSecret(session)
+			if result == vaultFound {
+				if secret.Kind == otp.TOTP && rule.WaitForTOTP {
+					session.term.autofill.HoldPrompt(rule.ID)
+					state.sendTOTP(session, rule, secret)
+					return
+				}
+				value = secret.Code(state.options.WallNow())
+			}
 		}
 	case autofill.SendText:
 		value, result = state.vaultSecret(autofillSecretName(rule))
@@ -272,13 +351,19 @@ func (state *State) sendAutofill(session *Session, rule *autofill.Rule) {
 		state.status = fmt.Sprintf(m.StatusNoSecret, rule.Name)
 		return
 	}
+	state.writeAutofill(session, rule, value)
+}
+
+func (state *State) writeAutofill(session *Session, rule *autofill.Rule, value string) bool {
 	payload := []byte(value)
 	if rule.Enter {
 		payload = append(payload, '\r')
 	}
 	if session.term.sendSecret(payload) {
-		state.status = fmt.Sprintf(m.StatusFiredFmt, rule.Name)
+		state.status = fmt.Sprintf(state.messages.Autofill.StatusFiredFmt, rule.Name)
+		return true
 	}
+	return false
 }
 
 type vaultResult uint8
@@ -309,25 +394,24 @@ func (state *State) vaultSecret(name string) (string, vaultResult) {
 	return value, vaultFound
 }
 
-// takeOTP is the current code of an account's secret. A counter-based secret
+// autofillSecret reads the OTP settings. A counter-based secret
 // moves on with every code used, or the next one would repeat.
-func (state *State) takeOTP(session *Session) (string, vaultResult) {
+func (state *State) autofillSecret(session *Session) (otp.Secret, vaultResult) {
 	name := state.otpSecretName(session)
 	value, result := state.vaultSecret(name)
 	if result != vaultFound {
-		return "", result
+		return otp.Secret{}, result
 	}
 	secret, err := otp.Parse(value)
 	if err != nil {
-		return "", vaultMissing
+		return otp.Secret{}, vaultMissing
 	}
-	code := secret.Code(state.options.WallNow())
 	if secret.Kind == otp.HOTP {
 		if err := state.secrets.vault.Set(name, secret.Next().String()); err != nil {
 			state.status = fmt.Sprintf(state.messages.VaultSaveFailedFmt, state.vaultErrorText(err))
 		}
 	}
-	return code, vaultFound
+	return secret, vaultFound
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +422,7 @@ func (state *State) openAutofillDialog(rule *autofill.Rule) {
 	form.editing = rule
 	form.name, form.pattern, form.fixed, form.scope = text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}
 	form.send, form.enter, form.skipConfirm = autofill.SendPassword, true, false
+	form.waitForTOTP = rule != nil && rule.WaitForTOTP
 	form.dialogError, form.fixedShown = "", false
 	if rule != nil {
 		form.name.Insert(rule.Name)
@@ -382,6 +467,8 @@ func (state *State) clickAutofillDialog(id gfx.ID) {
 		form.send = autofill.SendText
 	case hitAutofillEnter:
 		form.enter = !form.enter
+	case hitAutofillWaitForTOTP:
+		form.waitForTOTP = !form.waitForTOTP
 	case hitAutofillSkipConfirm:
 		form.skipConfirm = !form.skipConfirm
 	}
@@ -426,7 +513,7 @@ func (state *State) submitAutofillRule() {
 	}
 	rule := &autofill.Rule{
 		Name: name, Pattern: pattern, Send: form.send, Scope: scope,
-		Enter: form.enter, SkipConfirm: form.skipConfirm,
+		Enter: form.enter, SkipConfirm: form.skipConfirm, WaitForTOTP: form.send == autofill.SendOTP && form.waitForTOTP,
 	}
 	if edited := form.editing; edited != nil {
 		rule.ID, rule.Enabled = edited.ID, edited.Enabled
@@ -563,6 +650,8 @@ func (state *State) declareAutofillDialog() {
 	body := 3*row + 58 + 2*dialogCheckRowHeight // name, pattern and scope; the sending choice; two boxes
 	if form.send == autofill.SendText {
 		body += row
+	} else if form.send == autofill.SendOTP {
+		body += dialogCheckRowHeight
 	}
 	viewport := dialogViewport()
 	height := dialogContentHeight(ui.Canvas(), *ui.PageTheme(), viewport, 600, "", withError(body, form.dialogError))
@@ -613,6 +702,9 @@ func (state *State) declareAutofillBody() {
 		}
 		state.declareAutofillField(3, hitAutofillScope, m.Scope, m.ScopePlaceholder, false)
 		state.declareDialogCheck(hitAutofillEnter, m.Enter, form.enter, dialogCheckGapAbove, dialogCheckGapBelow)
+		if form.send == autofill.SendOTP {
+			state.declareDialogCheck(hitAutofillWaitForTOTP, m.WaitForTOTP, form.waitForTOTP, dialogCheckGapAbove, dialogCheckGapBelow)
+		}
 		state.declareDialogCheck(hitAutofillSkipConfirm, m.SkipConfirm, form.skipConfirm, dialogCheckGapAbove, dialogCheckGapBelow)
 		if form.dialogError != "" {
 			ui.TextSelectionArea(&form.dialogErrorSelection).Children(func() {
@@ -707,12 +799,11 @@ func (state *State) paintAutofillSettings(page *settingsPage) {
 	m := state.messages.Autofill
 	rules := state.autofillRules.rules
 	page.group(m.Group, func() {
-		page.actionRow(m.Row, fmt.Sprintf(state.messages.RuleManagement.CountFmt, len(rules)), false,
-			components.ButtonAction{ID: hitSettingsAutofillManage, Label: state.messages.RuleManagement.Manage, Variant: components.ButtonDefault})
 		full := len(rules) >= autofill.MaxRules
-		page.actionRow(m.Row, m.RowDescription, full,
-			components.ButtonAction{ID: hitSettingsAutofillSudo, Label: m.PresetSudo, Variant: components.ButtonDefault},
-			components.ButtonAction{ID: hitSettingsAutofillAdd, Label: m.Add, Variant: components.ButtonDefault})
+		page.actionRowFlow(m.Row, state.settingsManageSummary(len(rules)), false,
+			components.ButtonAction{ID: hitSettingsAutofillManage, Label: state.messages.SettingsManage, Variant: components.ButtonDefault},
+			components.ButtonAction{ID: hitSettingsAutofillSudo, Label: m.PresetSudo, Variant: components.ButtonDefault, Disabled: full},
+			components.ButtonAction{ID: hitSettingsAutofillAdd, Label: m.Add, Variant: components.ButtonDefault, Disabled: full})
 		// Saved passwords offered at a prompt are filling in too, by choice.
 		page.demoToggleRow(settingsDemoPasswordHint, state.messages.Tools.PasswordHintRow, state.messages.Tools.PasswordHintDescription, !state.passwordHintOff, hitSettingsPasswordHintToggle)
 	})
@@ -722,20 +813,21 @@ func (state *State) paintAutofillSettings(page *settingsPage) {
 // The state file
 
 type savedAutofill struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Pattern string   `json:"pattern"`
-	Send    string   `json:"send"`
-	Enter   bool     `json:"enter,omitempty"`
-	Enabled bool     `json:"enabled,omitempty"`
-	Scope   []string `json:"scope,omitempty"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Pattern     string   `json:"pattern"`
+	Send        string   `json:"send"`
+	Enter       bool     `json:"enter,omitempty"`
+	Enabled     bool     `json:"enabled,omitempty"`
+	Scope       []string `json:"scope,omitempty"`
+	WaitForTOTP bool     `json:"wait_for_totp,omitempty"`
 }
 
 func (state *State) saveAutofillRules(saved *savedState) {
 	for _, rule := range state.autofillRules.rules {
 		saved.Autofill = append(saved.Autofill, savedAutofill{
 			ID: rule.ID, Name: rule.Name, Pattern: rule.Pattern, Send: rule.Send.String(),
-			Enter: rule.Enter, Enabled: rule.Enabled, Scope: rule.Scope,
+			Enter: rule.Enter, Enabled: rule.Enabled, Scope: rule.Scope, WaitForTOTP: rule.WaitForTOTP,
 		})
 		if rule.SkipConfirm {
 			if saved.AutofillApprovals == nil {
@@ -756,7 +848,7 @@ func (state *State) restoreAutofill(saved savedState) {
 	for _, entry := range saved.Autofill {
 		rule := &autofill.Rule{
 			ID: entry.ID, Name: cleanSnippetText(entry.Name, maxAutofillName), Pattern: entry.Pattern,
-			Send: autofill.SendFromString(entry.Send), Enter: entry.Enter, Enabled: entry.Enabled, Scope: entry.Scope,
+			Send: autofill.SendFromString(entry.Send), Enter: entry.Enter, Enabled: entry.Enabled, Scope: entry.Scope, WaitForTOTP: entry.Send == "otp" && entry.WaitForTOTP,
 		}
 		if rule.ID == "" || seen[rule.ID] || rule.Name == "" || rule.Send == 0 ||
 			len(state.autofillRules.rules) >= autofill.MaxRules || rule.Compile() != nil {

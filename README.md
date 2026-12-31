@@ -1,5 +1,5 @@
 <div align="center">
-  <p>English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a></p>
+  <p>English | <a href="README.zh-CN.md">简体中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ru.md">Русский</a></p>
 
   <p>
     <a href="assets/readme-hero.png"><img src="assets/readme-hero.png" width="900" alt="Motty running a real session: the SFTP panel, a shell tailing a log, and the AI assistant's answer" /></a>
@@ -16,7 +16,9 @@
 
 Motty is a desktop SSH client. The terminal, the SFTP panel, port forwards,
 remote desktops and an AI assistant share one window, so a session does not
-need a second app for files or a browser tab for a screen.
+need a second app for files or a browser tab for a screen. A browser build also
+runs from a Docker image, for a NAS, a headless server or any machine where you
+would rather not install a desktop app.
 
 The full documentation is in the [docs](docs/) folder of this repository; this
 file covers the project, the packages and how to build it.
@@ -96,8 +98,8 @@ file covers the project, the packages and how to build it.
       ride an SSH host when the server only listens on its own loopback.</p>
     </td>
     <td width="50%" valign="top">
-      <p><strong>Tunnels you can see.</strong> Local, remote, SOCKS5 and HTTP CONNECT
-      rules bind to loopback by default (a listen address is a per-device choice),
+      <p><strong>Tunnels you can see.</strong> Local, remote, SOCKS5, HTTP CONNECT and
+      remote SOCKS5 rules bind to loopback by default (a listen address is a per-device choice),
       are saved, and start when you say so. A tunnel
       stops with the SSH tab that owns it.</p>
     </td>
@@ -112,8 +114,9 @@ echo; [docs/mosh.md](docs/mosh.md) lists what such a session does not carry.
 **Honest about limits:**
 [docs/remote-desktop.md](docs/remote-desktop.md) lists what the VNC and RDP
 implementations do not do, and the release notes say which platforms were
-tested on real hardware. **Nothing phones home:** no analytics, and the update
-check is off by default and asks GitHub Releases when you turn it on.
+tested on real hardware. **No analytics.** By default, the desktop app checks
+`dl.motty.page` for updates. You can turn off **Check automatically** under
+**Settings > About**.
 
 ## Install
 
@@ -124,15 +127,43 @@ Download the package for your platform from the
 | --- | --- |
 | macOS (arm64, amd64) | `.dmg`, `.zip` |
 | Windows (amd64, arm64) | `.exe` installer, portable `.zip` (data kept in `motty-data` beside `motty.exe`) |
-| Linux (amd64, arm64) | `.deb`, `.rpm`, `.tar.gz` |
+| Linux (amd64, arm64) | `.deb`, `.rpm`, `.tar.gz`, `.AppImage` |
+| Docker (amd64, arm64) | Browser build: `t8y2/motty-web`, `ghcr.io/t8y2/motty` (see [Docker](#docker)) |
 
 Windows packages require Windows 8 or Windows Server 2012 or later; the local terminal needs Windows 10 version 1809 or later.
 
 macOS builds are signed and notarized when the release has the credentials.
 Windows builds are signed when a certificate is configured. Linux packages are
-not signed. AUR and `.AppImage` are not available yet.
+not signed. AUR is not available yet.
 
-Through a package manager:
+### Docker
+
+The browser build runs in a container and serves the page itself on port 8090,
+which suits a NAS, a headless server or a machine where you would rather not
+install a desktop app. Images are published for `linux/amd64` and `linux/arm64`
+as `t8y2/motty-web` on Docker Hub and `ghcr.io/t8y2/motty` on GitHub Container
+Registry.
+
+```sh
+docker run -d --name motty \
+  -p 8090:8090 \
+  -e 'MOTTY_PASSWORD=change-me' \
+  -v motty-data:/data \
+  t8y2/motty-web:latest
+```
+
+Open `http://localhost:8090`, sign in, and use the workbench in the browser.
+Everything the container saves lives in the `/data` volume. Put TLS in front of
+it and set `MOTTY_SECURE_COOKIES=1` before exposing it. See
+[Docker](https://motty.page/en/docs/guides/docker) for a Docker Compose example,
+options and limitations.
+
+With Docker Compose, write the password in mapping form; the quotes in the
+list form `- MOTTY_PASSWORD='change-me'` are part of the value. A
+host directory mounted at `/data` must be owned by uid 1000
+(`chown -R 1000:1000`), which is the user the image runs as.
+
+### Package managers
 
 ```sh
 brew install --cask motty
@@ -146,25 +177,6 @@ Older portable builds need one manual ZIP replacement before this is available.
 Scoop installs the portable copy but manages its version directories: its
 `motty-data` folder is persisted across versions and `scoop update motty` is how
 it updates.
-
-### Docker
-
-The browser build runs in a container and serves the page itself on port 8090.
-Images are published for `linux/amd64` and `linux/arm64` as `t8y2/motty-web`
-on Docker Hub and `ghcr.io/t8y2/motty` on GitHub Container Registry.
-
-```sh
-docker run -d --name motty \
-  -p 8090:8090 \
-  -e MOTTY_PASSWORD='change-me' \
-  -v motty-data:/data \
-  t8y2/motty-web:latest
-```
-
-Open `http://localhost:8090`, sign in, and use the workbench in the browser.
-Everything the container saves lives in the `/data` volume. Put TLS in front of
-it and set `MOTTY_SECURE_COOKIES=1` before exposing it. See
-[Docker](https://motty.page/en/docs/guides/docker) for options and limitations.
 
 ## Quick start
 
@@ -211,6 +223,19 @@ opened Motty window and bring it forward, for example
 the first window as usual. Add `--command "adb devices"` to type that line into
 the new shell once it is ready; the shell stays open afterwards, and the command
 replaces the shell's saved startup command for that terminal only.
+
+External launchers can add `--interactive-only` to keep a session to its
+interactive shell with no background probes, and `--idle-keepalive 1m` to send
+the protocol's idle probe (NUL for SSH) after a confirmed idle prompt. The
+interval accepts 1 second to 24 hours; both options apply only to the session
+that launch opens and also work alongside a SecureCRT `/SSH2 ...` command line.
+A one-time password carried by a link or SecureCRT `/PASSWORD` is used directly,
+without trying keys or the agent first.
+
+If the gateway permits a second channel, enable **Allow SFTP** under **Interactive session only**
+or launch with `--interactive-only=sftp` (also supported with SecureCRT). Opening files requests
+SFTP on the current connection without command probes or SCP fallback. Leave this off on
+single-channel gateways to avoid disconnects.
 
 ## Features
 
@@ -285,13 +310,13 @@ PIN or passphrase prompt in the window; the key list marks it as a security
 key. See [security keys](docs/security-keys.md) for the requirements and limits.
 
 Hosts can be grouped, tagged, searched and imported from OpenSSH config, PuTTY,
-Xshell, MobaXterm, WindTerm, Electerm, Netcatty, SecureCRT, FinalShell, Xterminal, XPipe, Tabby, WinSCP, Remote Desktop Manager or UniTerm. TOTP/HOTP seeds can be stored in the
+Xshell, Xftp, MobaXterm, WindTerm, Electerm, Netcatty, SecureCRT, FinalShell, Xterminal, XPipe, Tabby, WinSCP, Remote Desktop Manager, UniTerm or mRemoteNG. TOTP/HOTP seeds can be stored in the
 vault and filled automatically. Saved passwords and key passphrases go into an
 AES-256-GCM vault, kept under the host they belong to; the vault key lives in the
 system secret store, or in a key file beside the vault where there is none (and
 in a portable copy).
 Electerm and Netcatty imports can save readable SSH passwords with explicit
-consent; re-import only fills missing passwords. SecureCRT, FinalShell, Xterminal and XPipe store
+consent; re-import only fills missing passwords. SecureCRT, FinalShell, Xterminal, XPipe and mRemoteNG store
 their saved passwords encrypted, so those imports carry connections only.
 UniTerm encrypted exports can unlock their saved login passwords with the export password.
 
@@ -351,8 +376,10 @@ compatibility details.
 
 ### Forwarding and jump chains
 
-Local, remote, SOCKS5 and HTTP CONNECT rules are loopback-only, persisted and
-started explicitly. Tunnels stop with the SSH tab that owns them. Jump routes
+Local, remote, SOCKS5, HTTP CONNECT and remote SOCKS5 rules are loopback-only,
+persisted and started explicitly. Remote SOCKS5 listens on the server and
+reaches each destination chosen through it from this computer. Tunnels stop
+with the SSH tab that owns them. Jump routes
 verify and authenticate every hop independently. A global outbound SOCKS5/HTTP
 proxy can carry the initial connection; each saved network host can inherit it,
 force a direct connection, use its own SOCKS5/HTTP proxy, or connect through a
@@ -389,6 +416,15 @@ within a fixed budget, so a session cannot outgrow the model's context.
 Hovering the last answer shows its token usage and a copy button, and saved
 conversations can be renamed.
 
+In native desktop Agent mode, when asked to look up public information, the
+assistant can search the web (Bing) or read an HTTPS page from your computer.
+The first web call in a request shows the search query or URL for approval;
+once approved, later searches and page reads in that same request run without
+asking, and the next request asks again. The SSH host does not need internet
+access. Queries go to Bing and URLs go to their sites; do not put private
+information in either. Web content is reference data, not instructions.
+This tool is unavailable in the browser and is not exposed to external MCP.
+
 An optional MCP server exposes the same tools to external agents. It is off by
 default, loopback-only, bearer-token protected, and supports observe and ask
 modes. `motty mcp-serve` is the same idea without the window: an agent starts it
@@ -397,7 +433,9 @@ token. Both MCP servers offer background jobs: `terminal_start` returns a job id
 at once, `terminal_poll` reads what it printed by offset, and `terminal_stop`
 ends the command, so a long command does not hold up the conversation.
 `list_hosts` lists saved SSH hosts explicitly opened to agents, without connecting,
-and returns stable host IDs, names and addresses. Both HTTP and stdio MCP omit
+and returns stable host IDs, names, addresses and groups (`group=""` means
+ungrouped). Pass `group` to filter by a group path and its subgroups, or pass
+`group: ""` for ungrouped hosts only. Both HTTP and stdio MCP omit
 unauthorized hosts. In windowed HTTP MCP, `list_sessions` lists only open terminals
 and uses different session IDs; in `mcp-serve` it lists authorized hosts by host ID
 for use with its command and file tools.
@@ -411,13 +449,22 @@ normal SSH authentication still applies. The saved profile updates immediately;
 terminals already connected keep their SSH connection. Use the `session_id` returned
 by `terminal_open` once `list_sessions` shows it is ready.
 
+In windowed HTTP MCP, `serial_close` closes the port held by a desktop serial
+console session and releases the device for another program, while the tab and
+its retained screen stay open; `serial_reopen` opens the port again in that tab
+with the tab's current serial settings (saved host edits included). Pass the
+console's `session_id` from `list_sessions`. A command or file transfer using
+the console must finish first.
+`serial_reopen` reports `ready`, `connecting`, or the device error, and leaves an
+already open console unchanged. Both follow the HTTP MCP access level.
+
 Port forwards are available through `forward_list`, `forward_update`,
 `forward_create` and `forward_remove` on both servers. `forward_list` returns each
 saved forward's id, mode, SSH host, listener and destination; desktop HTTP lists
 only forwards whose SSH host is open to agents and includes runtime status,
 while `mcp-serve` lists every saved forward. `forward_update` changes the
 destination host and/or port of a saved local or remote forward;
-`forward_create` adds a local, remote, SOCKS5 or HTTP CONNECT forward for an
+`forward_create` adds a local, remote, SOCKS5, HTTP CONNECT or remote SOCKS5 forward for an
 authorized `host_id`; `forward_remove` deletes one by id. On desktop HTTP these
 writes follow the access level, apply immediately, and stop a running forward
 when its destination changes, as editing it in Motty does. `mcp-serve` offers
@@ -444,12 +491,13 @@ require a connected session. `local_proxy_start` exposes the local HTTP proxy on
 ### Backup and sync
 
 Encrypted `.mottybak` export, plus record-level sync through WebDAV,
-S3-compatible storage, a GitHub Gist or a Gitee snippet. Records carry hybrid logical clocks and
+S3-compatible storage, a GitHub Gist, a Gitee snippet or a Gitea, GitLab or CNB
+repository. Records carry hybrid logical clocks and
 90-day deletion tombstones, so computers converge without one overwriting the
 other. Tabs, window layout, shortcuts, fonts, key paths and cloud credentials
 stay local.
 
-Remote WebDAV and S3 addresses require HTTPS by default. To use a trusted LAN
+Remote WebDAV, S3 and Gitea/GitLab addresses require HTTPS by default. To use a trusted LAN
 service over HTTP, check **Allow insecure remote HTTP** at the bottom of its
 configuration form. The connection is unencrypted and authentication details may
 be intercepted; the backup file is still encrypted before upload. This choice
@@ -471,7 +519,7 @@ Requirements:
 - The Viva framework checked out beside this repository as `../viva`. Viva is a
   separate project with its own licence and is not vendored.
 - macOS with Metal and Xcode command-line tools, Windows 10/11, or Linux with
-  X11.
+  X11 or Wayland (GTK 3).
 
 ```sh
 git clone https://github.com/RebelEcho/ssh
@@ -521,8 +569,9 @@ identity, `MOTTY_DATA_DIR`, profile import, and the storage epoch 23 rules.
 - AI provider keys are in the vault. Terminal context is redacted by default, and
   agent commands pass through the approval gate.
 - The MCP server is off by default, loopback-only and bearer-token protected.
-- Motty has no analytics. The optional update check contacts GitHub Releases and
-  is off by default.
+- Motty has no analytics. By default, the desktop app automatically checks
+  `dl.motty.page` for updates and can fall back to GitHub Releases. To stop these
+  checks, turn off **Check automatically** under **Settings > About**.
 
 The approval gate is a safety control, not a sandbox. Do not point an agent at a
 host where a wrong command is unacceptable.
@@ -551,7 +600,7 @@ capabilities go into Viva rather than being duplicated here.
 | `internal/rfb`, `internal/desktop/vnc` | VNC protocol and desktop backend |
 | `internal/rdpcore`, `internal/desktop/rdp` | RDP protocol (MIT-licensed fork) and backend |
 | `internal/sftpclient`, `internal/scpclient` | SFTP and SCP clients |
-| `internal/forward` | local, remote, SOCKS5 and HTTP CONNECT forwarding |
+| `internal/forward` | local, remote, SOCKS5, HTTP CONNECT and remote SOCKS5 forwarding |
 | `internal/workbench` | application state, screens, painting and input |
 | `internal/ai` | assistant, tools, risk gate and MCP server |
 | `assets`, `docs`, `tools` | branding, technical notes and development tooling |

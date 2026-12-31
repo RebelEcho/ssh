@@ -126,16 +126,16 @@ func (s *State) noteMentionNames() []mentionName {
 		}
 		used[strings.ToLower(token)] = true
 		r.Token = token
-		detail := s.noteText("Note", "笔记")
+		detail := s.noteText("Note", "笔记", "Заметка")
 		switch r.Kind {
 		case "folder":
-			detail = s.noteText("Folder", "文件夹")
+			detail = s.noteText("Folder", "文件夹", "Папка")
 		case "tag":
-			detail = s.noteText("Tag", "普通标签")
+			detail = s.noteText("Tag", "普通标签", "Метка")
 		case "host":
-			detail = s.noteText("Host tag", "主机标签")
+			detail = s.noteText("Host tag", "主机标签", "Метка хоста")
 		case "host_group":
-			detail = s.noteText("Group tag", "分组标签")
+			detail = s.noteText("Group tag", "分组标签", "Метка группы")
 		}
 		names = append(names, mentionName{name: token, title: r.Title, detail: detail, noteReference: &r})
 	}
@@ -147,6 +147,11 @@ func noteReferenceWords(message string) []string {
 	words := []string{}
 	runes := []rune(message)
 	for at := 0; at < len(runes); at++ {
+		if runes[at] == '`' {
+			next, _ := skipMarkdownCodeSpan(runes, at)
+			at = next - 1
+			continue
+		}
 		if runes[at] != '@' || at > 0 && mentionEmailPrefix(runes[at-1]) {
 			continue
 		}

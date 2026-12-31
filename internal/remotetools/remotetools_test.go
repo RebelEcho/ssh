@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -444,6 +445,118 @@ func TestContainerCustomShellCommand(t *testing.T) {
 	}
 }
 
+func TestContainerShellUsesResolvedEnginePath(t *testing.T) {
+	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
+	for _, tc := range []struct {
+		name        string
+		system      string
+		program     string
+		runtime     Runtime
+		wrapContext bool
+		wantPrefix  string
+	}{
+		{"docker_usr_local_bin", "linux", "/usr/local/bin/docker", RuntimeDocker, false, "/usr/local/bin/docker exec -it "},
+		{"docker_homebrew_with_context_runner", "darwin", "/opt/homebrew/bin/docker", RuntimeDocker, true, "/opt/homebrew/bin/docker exec -it "},
+		{"podman_usr_local_bin", "linux", "/usr/local/bin/podman", RuntimePodman, false, "/usr/local/bin/podman exec -it "},
+		{"nerdctl_k8s_usr_local_bin", "linux", "/usr/local/bin/nerdctl", RuntimeContainerdK8s, false, "/usr/local/bin/nerdctl --namespace k8s.io exec -it "},
+		{"crictl_kube_bin", "linux", "/opt/kube/bin/crictl", RuntimeContainerdCRI, false, "/opt/kube/bin/crictl exec -it "},
+		{"windows_keeps_runtime_command", "windows", "docker", RuntimeDocker, false, "docker exec -it "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var runner Runner = &engineRunner{
+				Runner:  &shellProbeRunner{},
+				system:  tc.system,
+				runtime: tc.runtime,
+				program: tc.program,
+			}
+			if tc.wrapContext {
+				runner = ForContext(runner, "colima")
+			}
+			got, err := ShellCommand(context.Background(), runner, tc.runtime, full)
+			if err != nil {
+				t.Fatalf("ShellCommand: %v", err)
+			}
+			if !strings.HasPrefix(got, tc.wantPrefix+full+" ") {
+				t.Fatalf("ShellCommand = %q, want prefix %q", got, tc.wantPrefix+full+" ")
+			}
+			custom, err := CustomShellCommand(context.Background(), runner, tc.runtime, full, "bash -l")
+			if err != nil {
+				t.Fatalf("CustomShellCommand: %v", err)
+			}
+			if !strings.HasPrefix(custom, tc.wantPrefix+full+" bash -l") {
+				t.Fatalf("CustomShellCommand = %q, want prefix %q", custom, tc.wantPrefix+full+" bash -l")
+			}
+		})
+	}
+}
+
+func TestWindowsContainerShellArgv(t *testing.T) {
+	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
+	base := &shellProbeRunner{}
+
+	dockerPath := `C:\Program Files\Docker\Docker\resources\bin\docker.exe`
+	dockerRunner := ForContext(&engineRunner{
+		Runner:  base,
+		system:  "windows",
+		runtime: RuntimeDocker,
+		program: dockerPath,
+	}, "desktop-linux")
+	_, argv, err := ShellCommandArgv(context.Background(), dockerRunner, RuntimeDocker, full)
+	if err != nil {
+		t.Fatalf("ShellCommandArgv(docker): %v", err)
+	}
+	wantDocker := []string{
+		dockerPath, "--context", "desktop-linux",
+		"exec", "-it",
+		full, "bash", "-c", "stty iutf8 2>/dev/null; exec bash",
+	}
+	if !slices.Equal(argv, wantDocker) {
+		t.Fatalf("ShellCommandArgv(docker) = %#v, want %#v", argv, wantDocker)
+	}
+
+	podmanPath := `C:\Program Files\RedHat\Podman\podman.exe`
+	podmanRunner := &engineRunner{
+		Runner:  base,
+		system:  "windows",
+		runtime: RuntimePodman,
+		program: podmanPath,
+	}
+	_, customArgv, err := CustomShellCommandArgv(context.Background(), podmanRunner, RuntimePodman, full, `sh -c "echo it's ok"`)
+	if err != nil {
+		t.Fatalf("CustomShellCommandArgv(podman): %v", err)
+	}
+	wantCustom := []string{podmanPath, "exec", "-it", full, "sh", "-c", "echo it's ok"}
+	if !slices.Equal(customArgv, wantCustom) {
+		t.Fatalf("CustomShellCommandArgv(podman) = %#v, want %#v", customArgv, wantCustom)
+	}
+
+	// Verify production ResolveEngine on Windows preserves an absolute path
+	// returned by the probe and passes it through ShellCommandArgv.
+	probe := &scriptedRunner{
+		results: []scriptedResult{
+			{output: dockerPath + "\r\n"},
+			{output: ""},
+		},
+	}
+	resolved, runtime, err := ResolveEngine(context.Background(), ForSystem(probe, "windows"))
+	if err != nil || runtime != RuntimeDocker {
+		t.Fatalf("ResolveEngine(windows) = %v, %v", runtime, err)
+	}
+	_, resolvedArgv, err := ShellCommandArgv(context.Background(), resolved, runtime, full)
+	if err != nil {
+		t.Fatalf("ShellCommandArgv(resolved windows): %v", err)
+	}
+	if len(resolvedArgv) == 0 || resolvedArgv[0] != dockerPath {
+		t.Fatalf("resolved windows argv[0] = %#v, want %q", resolvedArgv, dockerPath)
+	}
+
+	for _, bad := range []string{`C:\Windows\System32\cmd.exe`, `..\docker.exe`, `docker.exe`} {
+		if program, _, ok := resolveEngineProgram("windows", bad); ok {
+			t.Fatalf("resolveEngineProgram(windows, %q) unexpectedly accepted %q", bad, program)
+		}
+	}
+}
+
 func TestContainerShellLocaleDetectionAndValidation(t *testing.T) {
 	full := "0f1e2d3c4b5a" + strings.Repeat("0", 52)
 	for _, tc := range []struct {
@@ -805,6 +918,13 @@ func TestComposeCompatibilityReportsUnsupportedFormatRatherThanEmptyProjects(t *
 	runner = &scriptedRunner{results: []scriptedResult{{output: "docker: 'compose' is not a docker command", err: errors.New("exit status 1")}}}
 	if _, err := Compose(context.Background(), runner); !errors.Is(err, ErrNoCompose) {
 		t.Fatalf("missing plugin reported as an unsupported format: %v", err)
+	}
+	runner = &scriptedRunner{results: []scriptedResult{{
+		output: "Error: looking up compose provider failed\n7 errors occurred:\n\t* exec: \"docker-compose\": executable file not found in $PATH\n",
+		err:    errors.New("exit status 125"),
+	}}}
+	if _, err := Compose(context.Background(), runner); !errors.Is(err, ErrNoCompose) {
+		t.Fatalf("podman missing compose provider was not reported as ErrNoCompose: %v", err)
 	}
 	runner = &scriptedRunner{results: []scriptedResult{{output: "Name Status Config Files\nweb running /srv/web/compose.yml\n"}}}
 	if projects, err := Compose(context.Background(), runner); len(projects) != 0 || !errors.Is(err, ErrMalformed) {

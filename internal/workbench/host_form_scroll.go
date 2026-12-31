@@ -12,20 +12,43 @@ var hitHostFormViewport = tree.ID(hostFormHits, "viewport")
 var hitHostFormScrollbar = tree.ID(hostFormHits, "scrollbar")
 
 type hostFormScroll struct {
-	offset, grab float32
+	fullscreenDisplays []fullscreenDisplayChoice
+	offset, grab       float32
 	// pageScroll is the body's page scroll area as of this paint: the form reads
 	// and moves its offset instead of keeping a scroll of its own. viewport is
 	// where the body lies, for the pickers' clip and the tab ring's reveal.
 	pageScroll *ui.ScrollState
 	// scroller is the body's page scroll area, read after layout for the
 	// viewport the pickers clip to and the tab ring reveals inside.
-	scroller          ui.Box
-	viewport          gfx.Rect
+	scroller ui.Box
+	viewport gfx.Rect
+	// sidebarScroll, sidebarBox and sidebarViewport track the split dialog's
+	// left connection-type navigation scroll area and its keyboard stops.
+	sidebarScroll    *ui.ScrollState
+	sidebarBox       ui.Box
+	sidebarViewport  gfx.Rect
+	sidebarSearchBox ui.Box
+	sidebarItemBoxes [len(hostTypeCatalog)]ui.Box
+	sidebarItemKinds [len(hostTypeCatalog)]hostConnectionType
+	sidebarItemCount int
+	// chooserScroll, chooserBox and chooserViewport track the narrow-window
+	// grouped chooser scroll area so arrow navigation keeps focused cards visible.
+	chooserScroll    *ui.ScrollState
+	chooserBox       ui.Box
+	chooserViewport  gfx.Rect
+	chooserItemBoxes [len(hostTypeCatalog)]ui.Box
+	chooserItemKinds [len(hostTypeCatalog)]hostConnectionType
+	chooserItemCount int
+	typeCache        hostTypeFilterCache
+	// layoutBody tracks the destination, not the intermediate animation frames.
+	dialogViewport    gfx.Rect
+	sections          hostSections
+	layoutBody        gfx.Rect
 	maxOffset         float32
 	dragging, clipped bool
 	lastFocus         gfx.ID
 	lastError         string
-	stops             [96]hostFormStop
+	stops             [128]hostFormStop
 	count             int
 	// body is the slots the page laid out for the controls painted by hand.
 	body hostFormBody
@@ -41,10 +64,14 @@ type hostFormScroll struct {
 	fieldResolution, fieldNotes                                      dialogField
 	localStartField, remoteStartField                                dialogField
 	sharedFolderField                                                dialogField
-	wslUserField, wslDirectoryField, wslCommandField                 dialogField
+	alternateShellField                                              dialogField
+	wslUserField, startupDirectoryField, startupCommandField         dialogField
 	wslDistroField                                                   ui.FormFieldState
 	wslDistroBox                                                     ui.Box
 	wslDistroChoices                                                 []string
+	localShellField                                                  ui.FormFieldState
+	localShellBox                                                    ui.Box
+	localShellChoices                                                []string
 	// authField and portsField are the page form fields of the authentication
 	// choice and the detected serial ports; authBox is the choice itself, kept
 	// for the form's tab ring.
@@ -65,6 +92,10 @@ type hostFormScroll struct {
 	encodingField  ui.FormFieldState
 	encodingBox    ui.Box
 	encodingChoice string
+	// snippetField is the login snippet combobox's form field and snippetBox the
+	// combobox itself.
+	snippetField ui.FormFieldState
+	snippetBox   ui.Box
 	// iconField, iconBox and iconChoice are the icon select, and
 	// iconChoices/iconIcons the options and their art, rebuilt each paint.
 	iconField   ui.FormFieldState
@@ -113,18 +144,16 @@ type hostFormScroll struct {
 	loginPasswordLayout bool
 	// loginPromptLayout is the same for the login command's prompt pattern.
 	loginPromptLayout bool
-	// layoutProtocol is the protocol this frame's body was laid out for, before
-	// the page's choice writes the protocol a click chose.
+	// layoutProtocol is the protocol this frame's body was laid out for.
 	layoutProtocol hostProtocol
 	// layoutAdvancedOpen is whether the advanced rows were laid out this frame,
 	// before a page control can change the open state.
 	layoutAdvancedOpen bool
-	// algoBootTerminal, algoAuthAutomatic and algoShowsOTPRows are the
-	// conditions the advanced rows were laid out under, captured before the
-	// connection choice can change the protocol or authentication mid-frame.
+	// algoBootTerminal and algoAuthAutomatic are the conditions the advanced
+	// rows were laid out under, captured before a page control can change
+	// the protocol or authentication mid-frame.
 	algoBootTerminal  bool
 	algoAuthAutomatic bool
-	algoShowsOTPRows  bool
 	// choiceIDs are the last painted option of each page Choice, kept so the
 	// form's tab ring can reach a choice while it lies outside the viewport.
 	choiceIDs hostFormChoiceIDs
@@ -132,7 +161,6 @@ type hostFormScroll struct {
 	// the form laid out.
 	vncBody  hostVNCRowsBody
 	algoBody hostAlgoRowsBody
-	otpBody  hostOTPRowsBody
 	idleBody hostIdleKeepAliveRowsBody
 	// qualityBody is the quality section of a desktop host.
 	qualityBody hostQualityBody
@@ -148,7 +176,7 @@ type hostFormScroll struct {
 
 // hostFormChoiceIDs is the chosen option hit of each Choice of the host form.
 type hostFormChoiceIDs struct {
-	protocol, flow, backspace, enterKey, algo, transfer, loginPolicy gfx.ID
+	flow, backspace, deleteKey, enterKey, algo, transfer, loginPolicy gfx.ID
 }
 
 // hostFormBody is where the host form's body put each control: the slots it
@@ -158,20 +186,22 @@ type hostFormBody struct {
 	iconField, colorField, transfer, proxy, jump, advanced  ui.Box
 	vncRows                                                 ui.Box
 	flow, algo                                              ui.Box
-	backspace, enterKey                                     ui.Box
+	backspace, deleteKey, enterKey                          ui.Box
 	// proxyRow and jumpRow are the controls the proxy and jump fields place,
 	// and proxyAction and jumpAction the slots their buttons are painted in.
 	proxyRow, jumpRow       ui.Box
 	proxyAction, jumpAction ui.Box
 	// endpointSlots are the rows the endpoint block declared for its fields.
-	endpointSlots hostEndpointSlots
+	endpointSlots              hostEndpointSlots
+	otp                        hostOTPRowsBody
+	detailsHeader, detailsIcon ui.Box
 	// advancedHeader and advancedHeaderIcon are the row that opens the Advanced
 	// section and the chevron it paints, both declared by the page.
-	advancedHeader, advancedHeaderIcon  ui.Box
-	startHeader, startIcon, startBrowse ui.Box
+	advancedHeader, advancedHeaderIcon, advancedRows ui.Box
+	startHeader, startIcon, startBrowse              ui.Box
 	// fields are the page's text fields of this frame, for the tab ring: a control
 	// outside the clipped viewport is still reachable from the keyboard.
-	fields     [19]hostFormFieldRef
+	fields     [20 + 3*maxExpectSteps]hostFormFieldRef
 	fieldCount int
 }
 
@@ -198,6 +228,14 @@ type hostEndpointSlots struct {
 	address, picker, second, password, third, authentication, identity, passphrase, etPort ui.Box
 }
 
+type hostFormStopArea uint8
+
+const (
+	hostStopSidebar hostFormStopArea = iota
+	hostStopBody
+	hostStopFooter
+)
+
 type hostFormStop struct {
 	id gfx.ID
 	// focus is the identity the stop's control paints, when it paints one of
@@ -205,10 +243,22 @@ type hostFormStop struct {
 	// the handler and moves the keyboard to this one.
 	focus  gfx.ID
 	bounds gfx.Rect
-	body   bool
+	area   hostFormStopArea
 }
 
 func (f *hostFormScroll) addStop(id gfx.ID, bounds gfx.Rect, body bool) {
+	area := hostStopFooter
+	if body {
+		area = hostStopBody
+	}
+	f.addStopInArea(id, bounds, area)
+}
+
+func (f *hostFormScroll) addSidebarStop(id gfx.ID, bounds gfx.Rect) {
+	f.addStopInArea(id, bounds, hostStopSidebar)
+}
+
+func (f *hostFormScroll) addStopInArea(id gfx.ID, bounds gfx.Rect, area hostFormStopArea) {
 	if id.IsZero() || f.count == len(f.stops) {
 		return
 	}
@@ -218,17 +268,23 @@ func (f *hostFormScroll) addStop(id gfx.ID, bounds gfx.Rect, body bool) {
 		}
 	}
 	at := f.count
-	if body {
-		for at > 0 {
-			p := f.stops[at-1]
-			if p.body && (p.bounds.Y < bounds.Y || p.bounds.Y == bounds.Y && p.bounds.X <= bounds.X) {
+	for at > 0 {
+		p := f.stops[at-1]
+		if p.area < area {
+			break
+		}
+		if p.area == area {
+			if area != hostStopBody {
 				break
 			}
-			f.stops[at] = p
-			at--
+			if p.bounds.Y < bounds.Y || p.bounds.Y == bounds.Y && p.bounds.X <= bounds.X {
+				break
+			}
 		}
+		f.stops[at] = p
+		at--
 	}
-	f.stops[at] = hostFormStop{id: id, focus: id, bounds: bounds, body: body}
+	f.stops[at] = hostFormStop{id: id, focus: id, bounds: bounds, area: area}
 	f.count++
 }
 
@@ -270,12 +326,82 @@ func (state *State) hostFormPopupOpen() bool {
 // its backdrop: a wheel the body cannot use goes nowhere else, and the page's
 // own routing keeps the same event from falling back to the window's handler.
 func (state *State) scrollHostForm(event gfx.ScrollEvent) gfx.EventResult {
-	if !state.hostFormPageListOpen() && !hostFormContains(state.editor.form.viewport, event.X, event.Y) {
+	if state.editor.choosingType {
+		result := state.windowPage().RouteWheel(event)
+		result.Handled = true
+		return result
+	}
+	inSidebar := hostFormContains(state.editor.form.sidebarViewport, event.X, event.Y)
+	contained := hostFormContains(state.editor.form.viewport, event.X, event.Y)
+	listOpen := state.hostFormPageListOpen() || state.hostFormOwnPickerOpen()
+	if inSidebar && !listOpen {
+		result := state.windowPage().RouteWheel(event)
+		result.Handled = true
+		return result
+	}
+	if !listOpen && !contained {
+		return gfx.EventResult{Handled: true}
+	}
+	// The form's own open list owns the wheel over its popup and keeps it from
+	// the page behind the dialog elsewhere: a wheel off the form goes nowhere.
+	if state.hostFormOwnPickerOpen() && !contained {
 		return gfx.EventResult{Handled: true}
 	}
 	result := state.windowPage().RouteWheel(event)
+	if !result.Repaint && contained && state.hostFormOwnPickerOpen() && state.hostFormOwnPickerAt(event.X, event.Y) == hostFormPickerNone {
+		// An open list traps the focus for the keyboard, and the focus trap keeps
+		// the wheel from the form's scroll area. The form owns its wheel: outside
+		// the list the wheel still scrolls the form, carrying the field and its
+		// list until the field is out of sight and the list closes.
+		if scroll := state.editor.form.pageScroll; scroll != nil {
+			result = scroll.Wheel(event)
+		}
+	}
 	result.Handled = true
 	return result
+}
+
+type hostFormPicker uint8
+
+const (
+	hostFormPickerNone hostFormPicker = iota
+	hostFormPickerGroup
+	hostFormPickerTag
+)
+
+// hostFormOwnPickerAt reports which of the host form's own pickers has its open
+// list under the point.
+func (state *State) hostFormOwnPickerAt(x, y float32) hostFormPicker {
+	if p := &state.editor.groupPicker; p.control.Open && pointInRect(x, y, p.popup) {
+		return hostFormPickerGroup
+	}
+	if p := &state.editor.tagPicker; p.control.Open && pointInRect(x, y, p.popup) {
+		return hostFormPickerTag
+	}
+	return hostFormPickerNone
+}
+
+// scrollHostFormPicker gives the wheel to the open list of the host form's own
+// tag or group picker when the pointer is over it. A wheel over the list scrolls
+// the list and nowhere else; one off the list is the form's, handled by
+// scrollHostForm.
+func (state *State) scrollHostFormPicker(event gfx.ScrollEvent) (gfx.EventResult, bool) {
+	if state.modal != modalNewHost {
+		return gfx.EventResult{}, false
+	}
+	switch state.hostFormOwnPickerAt(event.X, event.Y) {
+	case hostFormPickerGroup:
+		return gfx.EventResult{Handled: true, Repaint: state.editor.groupPicker.control.Wheel(event)}, true
+	case hostFormPickerTag:
+		return gfx.EventResult{Handled: true, Repaint: state.editor.tagPicker.control.Wheel(event)}, true
+	}
+	return gfx.EventResult{}, false
+}
+
+// hostFormOwnPickerOpen reports whether the host form's own tag or group picker
+// has its list open.
+func (state *State) hostFormOwnPickerOpen() bool {
+	return state.editor.groupPicker.control.Open || state.editor.tagPicker.control.Open
 }
 
 // hostFormPageListOpen reports whether a page select or combobox of the form has
@@ -290,8 +416,11 @@ func (state *State) hostFormPageListOpen() bool {
 			return true
 		}
 	}
-	if f.encodingBox.Valid() {
-		if combo := f.encodingBox.ComboState(); combo != nil && combo.GetList().Open {
+	for _, box := range [...]ui.Box{f.encodingBox, f.snippetBox} {
+		if !box.Valid() {
+			continue
+		}
+		if combo := box.ComboState(); combo != nil && combo.GetList().Open {
 			return true
 		}
 	}
@@ -303,7 +432,7 @@ func hostFormContains(b gfx.Rect, x, y float32) bool {
 }
 
 func (state *State) hostFormKey(event gfx.KeyEvent) gfx.EventResult {
-	if state.modal != modalNewHost || state.hostFormPopupOpen() || event.Release {
+	if state.modal != modalNewHost || state.editor.choosingType || state.hostFormPopupOpen() || event.Release {
 		return gfx.EventResult{}
 	}
 	f := &state.editor.form
@@ -328,8 +457,11 @@ func (state *State) hostFormKey(event gfx.KeyEvent) gfx.EventResult {
 			at = (at + 1) % f.count
 		}
 		next := f.stops[at]
-		if next.body {
+		switch next.area {
+		case hostStopBody:
 			f.reveal(next.bounds)
+		case hostStopSidebar:
+			f.revealSidebar(next.bounds)
 		}
 		focus := next.focus
 		if focus.IsZero() {
@@ -436,6 +568,47 @@ func (f *hostFormScroll) reveal(bounds gfx.Rect) {
 		offset += bottom - view.Y - view.Height
 	}
 	f.scrollTo(offset)
+}
+
+func (f *hostFormScroll) revealSidebar(bounds gfx.Rect) bool {
+	return revealScrollRect(f.sidebarScroll, f.sidebarViewport, bounds)
+}
+
+func (f *hostFormScroll) revealSidebarKind(kind hostConnectionType) bool {
+	for i := 0; i < f.sidebarItemCount; i++ {
+		if f.sidebarItemKinds[i] == kind && f.sidebarItemBoxes[i].Valid() {
+			return f.revealSidebar(f.sidebarItemBoxes[i].Rect())
+		}
+	}
+	return false
+}
+
+func (f *hostFormScroll) revealChooser(bounds gfx.Rect) bool {
+	return revealScrollRect(f.chooserScroll, f.chooserViewport, bounds)
+}
+
+func (f *hostFormScroll) revealChooserKind(kind hostConnectionType) bool {
+	for i := 0; i < f.chooserItemCount; i++ {
+		if f.chooserItemKinds[i] == kind && f.chooserItemBoxes[i].Valid() {
+			return f.revealChooser(f.chooserItemBoxes[i].Rect())
+		}
+	}
+	return false
+}
+
+func revealScrollRect(scroll *ui.ScrollState, view, bounds gfx.Rect) bool {
+	if scroll == nil || bounds.Height <= 0 || view.Height <= 0 {
+		return false
+	}
+	before := scroll.Offset
+	offset := before
+	if bounds.Y < view.Y {
+		offset += bounds.Y - view.Y
+	} else if bottom := bounds.Y + bounds.Height; bottom > view.Y+view.Height {
+		offset += bottom - (view.Y + view.Height)
+	}
+	scroll.ScrollTo(max(0, min(scroll.Max(), offset)))
+	return scroll.Offset != before
 }
 
 // Host selectors paint while the body clip is open. Their popups belong to the

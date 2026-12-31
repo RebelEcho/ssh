@@ -14,8 +14,9 @@ import (
 	"motty/internal/update"
 )
 
-// Where the project and its community are. A moved group or site is changed in
-// one place, so the page and its help text cannot drift apart.
+// Where the project and its community are lives in about_links_on.go (plain)
+// and about_links_off.go (nocommunity): the URLs are build-tagged so a
+// nocommunity binary carries none of them.
 
 // linkMark is how a place to go is drawn: the glyph and its size, the chip it
 // stands on and the color it is drawn in. A glyph that carries colors of its
@@ -81,7 +82,8 @@ type aboutBuildInfo struct {
 	version     string
 	versionText string // the version as the page shows it
 	platform    string
-	build       string // the commit and its date, or "" without one
+	build       string // short commit hash
+	buildDate   string
 	runtime     string
 	copyText    string // the same facts as one block for a bug report
 }
@@ -116,13 +118,16 @@ func readAboutFacts(info *debug.BuildInfo) aboutBuildInfo {
 		if revision != "" {
 			facts.build = revision
 			if stamp, err := time.Parse(time.RFC3339, when); err == nil {
-				facts.build += " · " + stamp.Format("2006-01-02")
+				facts.buildDate = stamp.Format("2006-01-02")
 			}
 		}
 	}
 	facts.copyText = "Motty " + facts.version + "\nplatform: " + facts.platform + "\nruntime: " + facts.runtime + "\n"
 	if facts.build != "" {
 		facts.copyText += "build: " + facts.build + "\n"
+		if facts.buildDate != "" {
+			facts.copyText += "date: " + facts.buildDate + "\n"
+		}
 	}
 	facts.copyText += forkCopyLines()
 	return facts
@@ -148,7 +153,7 @@ func aboutPlatform(goos, goarch string) string {
 	case "386":
 		goarch = "x86"
 	}
-	return system + " · " + goarch
+	return system + " " + goarch
 }
 
 // buildText names the build, with a word of its own when no commit was recorded.
@@ -194,16 +199,21 @@ func (page *settingsPage) pair(first, second func()) {
 }
 
 // factTile is one fact of the build: its name above its value.
-func (page *settingsPage) factTile(icon uint8, label, value string) {
+func (page *settingsPage) factTile(icon uint8, label, value, detail string) {
 	pal := page.state.pal
-	tile := ui.Column().FillWidth().Height(60).PadSides(10, 12, 10, 12).Justify(ui.Center).Gap(3).Background(pal.surfaceSoft).Radius(radius.item)
+	tile := ui.Column().FillWidth().MinHeight(60).PadSides(10, 12, 10, 12).Justify(ui.Center).Gap(3).Background(pal.surfaceSoft).Radius(radius.item)
 	page.matchAnchor(label, tile, 0)
 	tile.Children(func() {
 		ui.Row().Items(ui.Center).Gap(6).Children(func() {
 			ui.Icon(lucideIcons[icon]).Size(14, 14).Color(pal.muted).Shrink(0)
-			ui.Text(label).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15)
+			ui.Text(label).FontSize(metrics.FontSizeS).Color(pal.muted)
 		})
-		ui.Text(value).Mono().FontSize(metrics.FontSizeM).Color(pal.text).LineHeight(19).Ellipsis()
+		ui.Row().FillWidth().Items(ui.Center).Gap(10).Children(func() {
+			ui.Text(value).FontSize(metrics.FontSizeM).Color(pal.text).Ellipsis()
+			if detail != "" {
+				ui.Text(detail).FontSize(metrics.FontSizeS).Color(pal.muted).Ellipsis()
+			}
+		})
 	})
 }
 
@@ -220,16 +230,16 @@ func (page *settingsPage) linkCard(id gfx.ID, mark linkMark, label, description 
 	if canvas.Focused() == id {
 		border = pal.focus
 	}
-	card := ui.Column().FillWidth().Height(86).PadSides(12, 12, 12, 12).Gap(5).Justify(ui.Center).Background(background).Radius(radius.control).Border(1, border)
+	card := ui.Column().FillWidth().MinHeight(86).PadSides(12, 12, 12, 12).Gap(5).Justify(ui.Center).Background(background).Radius(radius.control).Border(1, border)
 	page.matchAnchor(label, card, 0)
 	page.hitOn(card, id, label, gfx.HitOptions{Role: gfx.RoleLink, Cursor: gfx.PointerCursorHand, Description: description})
 	card.Children(func() {
 		ui.Row().Items(ui.Center).Gap(8).Children(func() {
 			page.linkMarkIcon(mark)
-			ui.Text(label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(pal.text).LineHeight(20).Grow(1).Ellipsis()
+			ui.Text(label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(pal.text).Grow(1).Ellipsis()
 			ui.Icon(lucideIcons[iconLink]).Size(12, 12).Color(pal.faint).Shrink(0)
 		})
-		ui.Paragraph(description, 2).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(15)
+		ui.Paragraph(description, 0).FontSize(metrics.FontSizeS).Color(pal.muted)
 	})
 }
 
@@ -247,8 +257,8 @@ func (page *settingsPage) linkMarkIcon(mark linkMark) {
 	})
 }
 
-// paintAboutSettings paints the About category: what this copy is, how to bring
-// it up to date, where to report a problem and where the project lives.
+// paintAboutSettings paints the About category: what this copy is, where to
+// ask and talk about it and where the project lives.
 func (state *State) paintAboutSettings(page *settingsPage) {
 	m, pal := state.messages, state.pal
 	facts := aboutFacts()
@@ -264,8 +274,9 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 			// A narrow page puts the copy button under the wordmark.
 			head := func() {
 				ui.Column().Grow(1).Children(func() {
-					page.add(settingsControl{kind: controlLogo, slot: ui.Slot().Size(lockupWidth, lockupHeight).Shrink(0)})
-					ui.Paragraph(m.About.Tagline, 2).FontSize(metrics.FontSizeS).Color(pal.muted).LineHeight(16).MarginSides(6, 0, 0, 0)
+					width, height := state.lockupDimensions()
+					page.add(settingsControl{kind: controlLogo, slot: ui.Slot().Size(width, height).Shrink(0)})
+					ui.Paragraph(m.About.Tagline, 0).FontSize(metrics.FontSizeS).Color(pal.muted).MarginSides(6, 0, 0, 0)
 				})
 			}
 			if page.width < aboutTwoColumnMin-120 {
@@ -275,7 +286,7 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 				})
 				return
 			}
-			ui.Row().Height(96).PadX(18).Gap(16).Items(ui.Center).Children(func() {
+			ui.Row().MinHeight(96).PadSides(14, 18, 14, 18).Gap(16).Items(ui.Center).Children(func() {
 				head()
 				page.button(hitAboutCopyInfo, copyAction, aiButtonOutline, false).Shrink(0)
 			})
@@ -284,27 +295,21 @@ func (state *State) paintAboutSettings(page *settingsPage) {
 			page.tileBox(func() {
 				ui.TextSelectionArea(&state.settings.aboutSelection).FillWidth().Gap(10).Children(func() {
 					page.pair(func() {
-						page.factTile(iconInfo, m.About.Version, facts.versionText)
+						page.factTile(iconInfo, m.About.Version, facts.versionText, "")
 					}, func() {
-						page.factTile(iconDesktop, m.About.Platform, facts.platform)
+						page.factTile(iconDesktop, m.About.Platform, facts.platform, "")
 					})
 					page.pair(func() {
-						page.factTile(iconWrench, m.About.Build, facts.buildText(m.About))
+						page.factTile(iconWrench, m.About.Build, facts.buildText(m.About), facts.buildDate)
 					}, func() {
-						page.factTile(iconTerminal, m.About.Runtime, facts.runtime)
+						page.factTile(iconTerminal, m.About.Runtime, facts.runtime, "")
 					})
 					page.paintForkFacts()
 				})
 			})
 		})
-		// The update controls change the copy the facts above describe, so they
-		// sit with it rather than among the application's other preferences.
-		// A -tags noupdates build shows only the build facts.
-		if !updatesDisabled {
-			page.group(m.About.UpdateTitle, func() {
-				state.paintUpdateRows(page)
-			})
-		}
+		// A -tags nocommunity build shows only the build facts and the fork's own
+		// places: the upstream community and project cards are compiled out.
 		if !communityDisabled {
 			page.group(m.About.CommunityTitle, func() {
 				page.tileBox(func() {

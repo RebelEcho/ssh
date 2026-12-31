@@ -17,6 +17,17 @@ import (
 	"motty/internal/ai/store"
 )
 
+func aiRemoteTools(config agent.Config) []string {
+	if config.Tools == nil {
+		return nil
+	}
+	names := make([]string, 0, len(config.Tools))
+	for _, spec := range config.Tools {
+		names = append(names, spec.Name)
+	}
+	return names
+}
+
 // aiRunAgent hands the assistant's agent loop to the relay over /ai/run. The
 // relay builds the provider, streams model output and runs the tool loop; the
 // browser answers each tool call with the local gate, so approvals and screen
@@ -39,7 +50,12 @@ func (state *State) aiRunAgent(ctx context.Context, config agent.Config, history
 	doneOnce := sync.Once{}
 	closedOnce := sync.Once{}
 	signal := func(result outcome) {
-		doneOnce.Do(func() { results <- result })
+		doneOnce.Do(func() {
+			if ctx.Err() != nil {
+				result.err = ctx.Err()
+			}
+			results <- result
+		})
 	}
 
 	var sendMu sync.Mutex
@@ -47,6 +63,9 @@ func (state *State) aiRunAgent(ctx context.Context, config agent.Config, history
 	send := func(message agent.RemoteClientMessage) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if !open {
 			return errors.New("the relay connection is closed")
 		}
@@ -61,19 +80,16 @@ func (state *State) aiRunAgent(ctx context.Context, config agent.Config, history
 	var onOpen, onMessage, onClose, onError js.Func
 	onOpen = js.FuncOf(func(js.Value, []js.Value) any {
 		start := agent.RemoteStart{
-			Provider: agent.RemoteProvider{
-				ID: provider.ID, Kind: provider.Kind, BaseURL: provider.BaseURL,
-				ModelsURL: provider.ModelsURL, APIKey: provider.APIKey,
-				ProxyURL: provider.ProxyURL, ProxyPassword: provider.ProxyPassword,
-				AuthStyle: provider.AuthStyle, APIFormat: provider.APIFormat,
-			},
-			Model: config.Model, System: config.System, Mode: config.Mode,
+			Provider:   aiRemoteProvider(provider),
+			RetryModel: run.decideRoute != nil,
+			Model:      config.Model, System: config.System, Mode: config.Mode,
 			History: agent.EncodeMessages(history), UserText: sent, UserImages: config.UserImages,
 			UserInHistory: config.UserInHistory, NoTools: config.NoTools, MaxSteps: config.MaxSteps,
 			StepTimeoutMS: config.StepTimeout.Milliseconds(), MaxTokens: config.MaxTokens,
 			ReasoningEffort: config.ReasoningEffort, SessionID: config.SessionID, Title: config.Title,
 			MaxToolResultBytes: config.MaxToolResultBytes, MaxHistoryBytes: config.MaxHistoryBytes,
 			Temperature: config.Temperature, RedactToolResults: config.RedactToolResults,
+			Tools: aiRemoteTools(config),
 		}
 		if err := send(agent.RemoteClientMessage{Type: "start", Start: &start}); err != nil {
 			signal(outcome{err: err})
@@ -97,6 +113,13 @@ func (state *State) aiRunAgent(ctx context.Context, config agent.Config, history
 			if message.Event != nil {
 				emit(*message.Event)
 			}
+		case "retry":
+			// The UI may wait for manual confirmation. Keep the socket responsive.
+			go func() {
+				if err := run.replyToRelayRetry(ctx, message, send); err != nil {
+					signal(outcome{err: err})
+				}
+			}()
 		case "tool":
 			go func(id int64, name, raw string) {
 				timeout := config.StepTimeout

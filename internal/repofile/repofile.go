@@ -3,8 +3,10 @@
 // CNB — test the token, upload and download. Gitea and GitLab are reached
 // through their REST API; CNB's has no call that makes a commit, so it is reached
 // through git's own HTTP protocol (package gitsmart). Every upload is a commit,
-// so the repository's history keeps the earlier versions of the backup; only
-// that one file is ever touched.
+// so the repository's history keeps the earlier versions of the backup. Gitea
+// and GitLab list and restore those commits directly; CNB exposes no history
+// here, and every fetch would download the whole HEAD tree, so it lists only
+// the current backup.
 package repofile
 
 import (
@@ -137,7 +139,8 @@ func New(config Config, client *http.Client) (*Client, error) {
 		return nil, err
 	}
 	config.Branch = strings.TrimSpace(config.Branch)
-	if strings.ContainsAny(config.Branch, "/\\\x00\r\n") || len(config.Branch) > 255 {
+	if strings.ContainsAny(config.Branch, "\\\x00\r\n") || len(config.Branch) > 255 ||
+		strings.HasPrefix(config.Branch, "/") || strings.HasSuffix(config.Branch, "/") || strings.Contains(config.Branch, "//") || strings.Contains(config.Branch, "..") {
 		return nil, errors.New("repofile: that is not a branch name")
 	}
 	config.Path = strings.Trim(strings.TrimSpace(config.Path), "/")
@@ -318,12 +321,12 @@ func (client *Client) projectRoute() string {
 	return "/repos/" + encodePath(Gitea, client.config.Repository)
 }
 
-// fileRoute is the route of the file under the project's API.
-func (client *Client) fileRoute() string {
+// fileRoute is the route of a file under the project's API.
+func (client *Client) fileRoute(filePath string) string {
 	if client.config.Provider == GitLab {
-		return client.projectRoute() + "/repository/files/" + encodePath(GitLab, client.config.Path)
+		return client.projectRoute() + "/repository/files/" + encodePath(GitLab, filePath)
 	}
-	return client.projectRoute() + "/contents/" + encodePath(Gitea, client.config.Path)
+	return client.projectRoute() + "/contents/" + encodePath(Gitea, filePath)
 }
 
 // branch is the branch to use: the configured one, or the repository's default
@@ -355,6 +358,14 @@ func (client *Client) branch(ctx context.Context) (string, error) {
 	return client.branchName, nil
 }
 
+// ResolvedBranch returns the branch used by Get, including a missing file.
+// It never queries the repository or follows a change of default branch.
+func (client *Client) ResolvedBranch() string {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	return client.branchName
+}
+
 // Test checks that the service answers, accepts the token and knows the
 // repository. A file that is not there yet is fine.
 func (client *Client) Test(ctx context.Context) error {
@@ -370,11 +381,21 @@ func (client *Client) Get(ctx context.Context) (data []byte, tag string, err err
 	if client.smart != nil {
 		return client.cnbGet(ctx)
 	}
+	return client.getPath(ctx, client.config.Path)
+}
+
+// getPath downloads one file of the repository at the branch.
+func (client *Client) getPath(ctx context.Context, filePath string) (data []byte, tag string, err error) {
 	branch, err := client.branch(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	response, err := client.do(ctx, http.MethodGet, client.fileRoute()+"?ref="+url.QueryEscape(branch), nil)
+	return client.getPathAt(ctx, filePath, branch)
+}
+
+// getPathAt downloads one file at a branch or commit.
+func (client *Client) getPathAt(ctx context.Context, filePath, ref string) (data []byte, tag string, err error) {
+	response, err := client.do(ctx, http.MethodGet, client.fileRoute(filePath)+"?ref="+url.QueryEscape(ref), nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -406,7 +427,7 @@ func (client *Client) Get(ctx context.Context) (data []byte, tag string, err err
 	if f.Content == "" && f.Size > 0 {
 		// Gitea leaves the content out of files above its blob limit; the raw
 		// route has the whole file.
-		if f.Content, err = client.raw(ctx, branch); err != nil {
+		if f.Content, err = client.raw(ctx, ref, filePath); err != nil {
 			return nil, "", err
 		}
 	}
@@ -420,8 +441,8 @@ func (client *Client) Get(ctx context.Context) (data []byte, tag string, err err
 }
 
 // raw downloads the file as it is, from the route that serves it whole.
-func (client *Client) raw(ctx context.Context, branch string) (string, error) {
-	route := client.projectRoute() + "/raw/" + encodePath(client.config.Provider, client.config.Path) + "?ref=" + url.QueryEscape(branch)
+func (client *Client) raw(ctx context.Context, branch, filePath string) (string, error) {
+	route := client.projectRoute() + "/raw/" + encodePath(client.config.Provider, filePath) + "?ref=" + url.QueryEscape(branch)
 	response, err := client.do(ctx, http.MethodGet, route, nil)
 	if err != nil {
 		return "", err
@@ -457,7 +478,7 @@ func (client *Client) Put(ctx context.Context, data []byte, previous string) (ta
 	if len(content) > maxRawBytes {
 		return "", cloudsync.ErrTooLarge
 	}
-	_, currentTag, err := client.Get(ctx)
+	_, currentTag, err := client.getPath(ctx, client.config.Path)
 	if err != nil && !errors.Is(err, cloudsync.ErrNotFound) {
 		return "", err
 	}
@@ -469,7 +490,7 @@ func (client *Client) Put(ctx context.Context, data []byte, previous string) (ta
 	case err == nil && currentTag != previous:
 		return "", cloudsync.ErrChanged
 	}
-	method, route := http.MethodPost, client.fileRoute()
+	method, route := http.MethodPost, client.fileRoute(client.config.Path)
 	body := map[string]any{"branch": branch, "content": content, "commit_message": CommitMessage}
 	if client.config.Provider == GitLab {
 		body["encoding"] = "base64"

@@ -250,8 +250,29 @@ func TestSplitInputDeliveringRequest(t *testing.T) {
 
 type memoryConn struct{ bytes.Reader }
 
-func (memoryConn) Write(p []byte) (int, error) { return len(p), nil }
-func (memoryConn) Close() error                { return nil }
+// Only the read loop owns the reader. Value receivers would copy its cursor.
+func (*memoryConn) Write(p []byte) (int, error) { return len(p), nil }
+func (*memoryConn) Close() error                { return nil }
+
+func TestMemoryConnConcurrentReadWriteClose(t *testing.T) {
+	conn := &memoryConn{*bytes.NewReader([]byte("request"))}
+	done := make(chan struct{})
+	// Use interface dispatch as in the server so inlining can't hide a receiver copy.
+	go func(w io.WriteCloser) {
+		defer close(done)
+		if n, err := w.Write([]byte("reply")); err != nil || n != len("reply") {
+			t.Errorf("Write = %d, %v", n, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}(conn)
+	got, err := io.ReadAll(conn)
+	<-done
+	if err != nil || string(got) != "request" {
+		t.Fatalf("ReadAll = %q, %v", got, err)
+	}
+}
 
 func FuzzConnectionInput(f *testing.F) {
 	setup := []byte{'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -264,9 +285,172 @@ func FuzzConnectionInput(f *testing.F) {
 		}
 		server := NewServer(Options{Width: 32, Height: 32})
 		defer server.Close()
-		conn := struct {
-			*memoryConn
-		}{&memoryConn{*bytes.NewReader(data)}}
-		_ = server.ServeConn(conn)
+		_ = server.ServeConn(&memoryConn{*bytes.NewReader(data)})
 	})
+}
+
+// A dialog may own the focus while only its child fields select key events.
+func TestKeyboardDeliveryWithinFocusSubtree(t *testing.T) {
+	server, c := startTestServer(t)
+	top, dialog, user, password := c.base|1, c.base|2, c.base|3, c.base|4
+	const keys = maskKeyPress | maskKeyRelease
+	c.createWindow(top, 0, 0, 200, 120, keys)
+	c.mapTestWindow(top)
+	c.createChildWindow(dialog, top, 10, 10, 180, 100, 0)
+	c.mapTestWindow(dialog)
+	c.createChildWindow(user, dialog, 5, 5, 150, 30, keys)
+	c.mapTestWindow(user)
+	c.createChildWindow(password, dialog, 5, 50, 150, 30, keys)
+	c.mapTestWindow(password)
+	c.sync()
+	setFocus := func(id uint32) {
+		t.Helper()
+		var payload []byte
+		put32(&payload, id)
+		put32(&payload, 0) // CurrentTime
+		c.send(opSetInputFocus, 1, payload)
+		c.sync()
+	}
+	checkKey := func(y int, want uint32) {
+		t.Helper()
+		server.SendPointer(top, 25, y, 0)
+		server.SendKey(top, 'a', true, false)
+		server.SendKey(top, 'a', false, false)
+		events := filterEvents(c.syncSkippingEvents(), evKeyPress, evKeyRelease)
+		if want == 0 {
+			if len(events) != 0 {
+				t.Fatalf("key escaped focus at y=%d: %v", y, events)
+			}
+			return
+		}
+		if len(events) != 2 {
+			t.Fatalf("at y=%d got %d key events, want press and release for %#x", y, len(events), want)
+		}
+		for i, typ := range []byte{evKeyPress, evKeyRelease} {
+			ev := events[i]
+			if ev[0] != typ || ev[1] != 38 || binary.LittleEndian.Uint32(ev[12:]) != want {
+				t.Fatalf("at y=%d got %v, want event %d for %#x", y, ev, typ, want)
+			}
+		}
+	}
+
+	setFocus(dialog)
+	checkKey(25, user)
+	checkKey(70, password)
+	checkKey(48, 0) // No selection in the dialog gap. Do not leak to top.
+	setFocus(user)
+	checkKey(70, user) // Hovering a sibling must not steal explicit focus.
+	setFocus(top)
+	checkKey(48, top) // Unselected descendants propagate up to the focus.
+	setFocus(focusNone)
+	checkKey(25, 0)
+}
+
+func TestInputOnlyWindowAttributesAndTakeFocus(t *testing.T) {
+	server, c := startTestServer(t)
+	top, proxy := c.base|1, c.base|2
+
+	// Top-level omits FocusChangeMask and advertises ICCCM globally active focus
+	// (WM_HINTS.input=False and WM_PROTOCOLS includes WM_TAKE_FOCUS), matching Java XToolkit.
+	c.createWindow(top, 0, 0, 200, 120, maskStructureNotify)
+	wmProtocols := c.intern("WM_PROTOCOLS")
+	wmDelete := c.intern("WM_DELETE_WINDOW")
+	wmTakeFocus := c.intern("WM_TAKE_FOCUS")
+
+	var prop []byte
+	put32(&prop, top)
+	put32(&prop, wmProtocols)
+	put32(&prop, atomAtom)
+	prop = append(prop, 32, 0, 0, 0)
+	put32(&prop, 2)
+	put32(&prop, wmDelete)
+	put32(&prop, wmTakeFocus)
+	c.send(opChangeProperty, 0, prop)
+
+	prop = nil
+	put32(&prop, top)
+	put32(&prop, atomWMHints)
+	put32(&prop, atomWMHints)
+	prop = append(prop, 32, 0, 0, 0)
+	put32(&prop, 3)
+	put32(&prop, 3) // InputHint | StateHint
+	put32(&prop, 0) // input = False
+	put32(&prop, 1) // initial_state = NormalState
+	c.send(opChangeProperty, 0, prop)
+
+	// InputOnly focus proxy sets KeyPress/KeyRelease/FocusChange directly in CreateWindow.
+	var create []byte
+	put32(&create, proxy)
+	put32(&create, top)
+	put16(&create, 0)
+	put16(&create, 0)
+	put16(&create, 1)
+	put16(&create, 1)
+	put16(&create, 0)
+	put16(&create, 2) // InputOnly
+	put32(&create, 0)
+	put32(&create, cwEventMask)
+	put32(&create, maskKeyPress|maskKeyRelease|maskFocusChange)
+	c.send(opCreateWindow, 0, create)
+	c.mapTestWindow(proxy)
+	c.mapTestWindow(top)
+	c.syncSkippingEvents()
+
+	server.SendFocus(top)
+	evs := filterEvents(c.syncSkippingEvents(), evFocusIn, evClientMessage)
+	if len(evs) != 1 || evs[0][0] != evClientMessage {
+		t.Fatalf("SendFocus events = %v, want single WM_TAKE_FOCUS ClientMessage", evs)
+	}
+	cm := evs[0]
+	if got := binary.LittleEndian.Uint32(cm[4:]); got != top {
+		t.Fatalf("WM_TAKE_FOCUS window = %#x, want %#x", got, top)
+	}
+	if got := binary.LittleEndian.Uint32(cm[8:]); got != wmProtocols {
+		t.Fatalf("WM_TAKE_FOCUS message type = %d, want %d", got, wmProtocols)
+	}
+	if got := binary.LittleEndian.Uint32(cm[12:]); got != wmTakeFocus {
+		t.Fatalf("WM_TAKE_FOCUS atom = %d, want %d", got, wmTakeFocus)
+	}
+	if ts := binary.LittleEndian.Uint32(cm[16:]); ts == 0 {
+		t.Fatalf("WM_TAKE_FOCUS timestamp = 0, want non-zero server time")
+	}
+
+	// Client moves focus to its InputOnly proxy; proxy must receive FocusIn and keys.
+	setFocus := func(id uint32) {
+		var p []byte
+		put32(&p, id)
+		put32(&p, 0)
+		c.send(opSetInputFocus, 1, p)
+	}
+	setFocus(proxy)
+	evs = filterEvents(c.syncSkippingEvents(), evFocusIn)
+	if len(evs) != 1 || binary.LittleEndian.Uint32(evs[0][4:]) != proxy {
+		t.Fatalf("proxy FocusIn events = %v, want FocusIn on %#x", evs, proxy)
+	}
+
+	server.SendKey(top, ksBackSpace, true, false)
+	server.SendKey(top, ksBackSpace, false, false)
+	evs = filterEvents(c.syncSkippingEvents(), evKeyPress, evKeyRelease)
+	if len(evs) != 2 || evs[0][0] != evKeyPress || evs[1][0] != evKeyRelease ||
+		binary.LittleEndian.Uint32(evs[0][12:]) != proxy || binary.LittleEndian.Uint32(evs[1][12:]) != proxy {
+		t.Fatalf("proxy key events = %v, want KeyPress+KeyRelease on %#x", evs, proxy)
+	}
+
+	// Defocusing the top-level must notify and clear focus on the descendant proxy
+	// so refocusing the top-level later lets the client re-acquire FocusIn.
+	server.SendFocus(0)
+	evs = filterEvents(c.syncSkippingEvents(), evFocusOut)
+	if len(evs) != 1 || binary.LittleEndian.Uint32(evs[0][4:]) != proxy {
+		t.Fatalf("SendFocus(0) events = %v, want FocusOut on %#x", evs, proxy)
+	}
+	server.SendFocus(top)
+	evs = filterEvents(c.syncSkippingEvents(), evClientMessage)
+	if len(evs) != 1 || binary.LittleEndian.Uint32(evs[0][12:]) != wmTakeFocus {
+		t.Fatalf("second SendFocus events = %v, want WM_TAKE_FOCUS", evs)
+	}
+	setFocus(proxy)
+	evs = filterEvents(c.syncSkippingEvents(), evFocusIn)
+	if len(evs) != 1 || binary.LittleEndian.Uint32(evs[0][4:]) != proxy {
+		t.Fatalf("refocused proxy events = %v, want FocusIn on %#x", evs, proxy)
+	}
 }

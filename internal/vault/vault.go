@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/argon2"
@@ -145,6 +146,9 @@ type Change struct {
 	Name   string
 	Value  string
 	Delete bool
+	// Restamp writes the value again even when it already matches, so a
+	// restored snapshot takes a newer version stamp.
+	Restamp bool
 }
 
 // SetStamper sets the source of version stamps. Stamps are opaque strings that
@@ -423,6 +427,48 @@ func (vault *Vault) Set(name, value string) error {
 	return vault.Apply([]Change{{Name: name, Value: value}})
 }
 
+// CopyOnce copies source to target and records receipt in the same write. A
+// live receipt prevents any later copy, even if target has since been deleted.
+// An existing target is never overwritten; it still consumes the receipt.
+// A live name under priorTargetsPrefix also consumes the receipt without
+// copying, for callers migrating previously copied values. Empty disables this
+// check. All checks share the write lock; the source remains available.
+func (vault *Vault) CopyOnce(source, target, receipt, priorTargetsPrefix string) error {
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+	if source == "" || target == "" || receipt == "" || source == target || source == receipt || target == receipt {
+		return errors.New("vault: copy requires three distinct secret names")
+	}
+	if err := vault.prepare(false); err != nil {
+		return err
+	}
+	if _, found, err := vault.get(receipt); err != nil || found {
+		return err
+	}
+	value, found, err := vault.get(source)
+	if err != nil || !found {
+		return err
+	}
+	if priorTargetsPrefix != "" {
+		plains, err := vault.openAll()
+		if err != nil {
+			return err
+		}
+		for _, plain := range plains {
+			if !plain.Deleted && strings.HasPrefix(plain.Name, priorTargetsPrefix) {
+				return vault.apply([]Change{{Name: receipt, Value: plain.Name}})
+			}
+		}
+	}
+	changes := []Change{{Name: receipt, Value: target}}
+	if _, found, err := vault.get(target); err != nil {
+		return err
+	} else if !found {
+		changes = append(changes, Change{Name: target, Value: value})
+	}
+	return vault.apply(changes)
+}
+
 // Apply validates and seals every local change before writing the vault once.
 // If any change fails, none of them become visible.
 func (vault *Vault) Apply(changes []Change) error {
@@ -496,7 +542,7 @@ func (vault *Vault) apply(changes []Change) error {
 		if change.Name == "" {
 			return errors.New("vault: a secret needs a name")
 		}
-		create = create || !change.Delete
+		create = create || !change.Delete || change.Restamp
 	}
 	if err := vault.prepare(create); err != nil {
 		return err
@@ -517,10 +563,13 @@ func (vault *Vault) apply(changes []Change) error {
 	for _, change := range changes {
 		position, known := positions[change.Name]
 		if change.Delete {
-			if !known || plains[position].Deleted {
+			if !known && !change.Restamp || known && plains[position].Deleted && !change.Restamp {
 				continue
 			}
 			if vault.stamper == nil {
+				if !known {
+					continue
+				}
 				records = slices.Delete(records, position, position+1)
 				plains = slices.Delete(plains, position, position+1)
 				delete(positions, change.Name)
@@ -539,13 +588,18 @@ func (vault *Vault) apply(changes []Change) error {
 				if err != nil {
 					return err
 				}
-				records[position], plains[position] = sealed, plain
+				if known {
+					records[position], plains[position] = sealed, plain
+				} else {
+					positions[change.Name] = len(records)
+					records, plains = append(records, sealed), append(plains, plain)
+				}
 			}
 			changed = true
 			continue
 		}
 
-		if known && !plains[position].Deleted && plains[position].Value == change.Value {
+		if known && !plains[position].Deleted && plains[position].Value == change.Value && !change.Restamp {
 			continue
 		}
 		stamp, err := vault.stamp()

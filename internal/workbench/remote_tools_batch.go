@@ -37,11 +37,15 @@ func (state *State) containerMatchesActiveFilter(c remotetools.Container) bool {
 	if view.tab != remoteContainers {
 		return true
 	}
-	if view.containerFilter == containerFilterRunning && !c.Running() {
-		return false
-	}
-	if view.containerFilter == containerFilterStopped && c.Running() {
-		return false
+	return remoteContainerMatchesFilter(view.containerFilter, c)
+}
+
+func remoteContainerMatchesFilter(filter remoteContainerFilter, c remotetools.Container) bool {
+	switch filter {
+	case containerFilterRunning:
+		return c.Running()
+	case containerFilterStopped:
+		return !c.Running()
 	}
 	return true
 }
@@ -212,7 +216,7 @@ func (state *State) visibleSelectableKeys() []string {
 
 func (state *State) selectAllState() (allChecked, partial bool, total int) {
 	view := &state.remote
-	if view.tab == remoteCompose || view.containerGroupMode {
+	if view.tab == remoteCompose || (view.containerGroupMode && !state.remoteCRI()) {
 		keys := state.visibleSelectableKeys()
 		total = len(keys)
 		if total == 0 {
@@ -611,7 +615,7 @@ func (state *State) runRemoteBatch(keys []string, work func(context.Context, rem
 	if token == 0 {
 		return
 	}
-	tab, sourceID, dockerContext := view.tab, session.ID, view.dockerContext
+	tab, scope := view.tab, view.actionScope()
 	view.failed, view.status = false, state.messages.Tools.RemoteLoading
 	runner := state.remoteCommandRunner(session)
 	go func() {
@@ -621,7 +625,7 @@ func (state *State) runRemoteBatch(keys []string, work func(context.Context, rem
 		state.postRemoteToolsUpdate(func(state *State) {
 			view := &state.remote
 			state.endRemoteAction(keys, token)
-			if view.session != sourceID || view.dockerContext != dockerContext {
+			if view.actionScope() != scope {
 				return
 			}
 			if view.tab != tab || !state.remoteToolsVisible() {
@@ -680,7 +684,7 @@ func (state *State) runPruneAction(target remotetools.PruneTarget) {
 	if token == 0 {
 		return
 	}
-	tab, sourceID, dockerContext := view.tab, session.ID, view.dockerContext
+	tab, scope := view.tab, view.actionScope()
 	view.failed, view.status = false, state.messages.Tools.RemoteLoading
 	runner := state.remoteCommandRunner(session)
 	go func() {
@@ -690,7 +694,7 @@ func (state *State) runPruneAction(target remotetools.PruneTarget) {
 		state.postRemoteToolsUpdate(func(state *State) {
 			view := &state.remote
 			state.endRemoteAction(keys, token)
-			if view.session != sourceID || view.dockerContext != dockerContext {
+			if view.actionScope() != scope {
 				return
 			}
 			if view.tab != tab || !state.remoteToolsVisible() {

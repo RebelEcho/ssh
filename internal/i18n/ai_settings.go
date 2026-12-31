@@ -4,7 +4,6 @@ package i18n
 type AISettingsMessages struct {
 	AIDefaultModelGroup    string
 	AIDefaultModelRow      string
-	AIDefaultModelDesc     string
 	AIDefaultModelNone     string
 	AIDefaultModelSearchPH string
 
@@ -62,30 +61,43 @@ type AISettingsMessages struct {
 	FormProxyPH              string
 	FormProxyHelp            string
 	FormProxySaved           string
-	FormKey                  string
-	FormKeyPH                string
-	FormKeySaved             string
-	FormSave                 string
-	FormAdd                  string
-	ErrFormName              string
-	ErrFormBaseURL           string
-	ErrFormModelsURL         string
-	ErrFormProxyURL          string
-	ErrFormKey               string
-	ErrFormSaveFmt           string
-	ErrModelName             string
-	ErrModelNotChat          string
-	CLIPath                  string
-	CLIPathDefault           string
-	CLIPathDetected          string
-	CLIPathNotFound          string
-	CLIFormDescription       string
-	CLIDefaultModel          string
-	CLIModelsNote            string
-	CLIModelsUnsupported     string
-	CLIModelsFetchedFmt      string
-	CLIErrModels             string
-	CodexModelsUnavailable   string
+	// The provider's extra request headers: one name-and-value pair per row,
+	// the buttons that add and remove a row, and the note and error the form
+	// shows about them.
+	FormHeader              string
+	FormHeaderPH            string
+	FormHeaderValue         string
+	FormHeaderValuePH       string
+	FormHeaderHelp          string
+	FormHeaderAdd           string
+	FormHeaderRemove        string
+	ErrFormHeader           string
+	HeaderValuesUnavailable string
+
+	FormKey                string
+	FormKeyPH              string
+	FormKeySaved           string
+	FormSave               string
+	FormAdd                string
+	ErrFormName            string
+	ErrFormBaseURL         string
+	ErrFormModelsURL       string
+	ErrFormProxyURL        string
+	ErrFormKey             string
+	ErrFormSaveFmt         string
+	ErrModelName           string
+	ErrModelNotChat        string
+	CLIPath                string
+	CLIPathDefault         string
+	CLIPathDetected        string
+	CLIPathNotFound        string
+	CLIFormDescription     string
+	CLIDefaultModel        string
+	CLIModelsNote          string
+	CLIModelsUnsupported   string
+	CLIModelsFetchedFmt    string
+	CLIErrModels           string
+	CodexModelsUnavailable string
 
 	CLIAuthTitle            string
 	CLIAuthLogin            string
@@ -98,12 +110,18 @@ type AISettingsMessages struct {
 	CLIAuthSigningIn        string
 	CLIAuthFailed           string
 	CLIAuthCanceled         string
+	CLIAuthCanceledCleared  string
+	CLIAuthReplaceTitle     string
+	CLIAuthReplaceBody      string
+	CLIAuthReplaceConfirm   string
 	CLIAuthTimeout          string
 	CLIAuthSensitive        string
 	CLIErrInstall           string
 	CLIErrVersion           string
 	CLIErrLogin             string
 	CLIErrRunFmt            string
+	CLIErrStartTimeout      string
+	CLIErrMCPStart          string
 	CLIErrImagesUnsupported string
 
 	CLIErrCompatibilityFmt string
@@ -224,6 +242,7 @@ type AISettingsMessages struct {
 	ModelReasoningDisable     string
 	ModelReasoningDisableDesc string
 	ModelReasoningPreset      string
+	ModelReasoningDefault     string
 	ModelReasoningPresetDesc0 string
 	ModelReasoningPresetDesc1 string
 	ModelReasoningPresetDesc2 string
@@ -236,36 +255,31 @@ type AISettingsMessages struct {
 	ModelReasoningTagOff      string
 
 	// Behaviour.
-	Instructions            string
-	InstructionsDesc        string
-	InstructionsPH          string
-	BehaviourTitle          string
-	AutoRun                 string
-	AutoRunDesc             string
-	RiskLow                 string
-	RiskMedium              string
-	RiskHigh                string
-	MaxSteps                string
-	MaxStepsDesc            string
-	TargetLimit             string
-	TargetLimitDesc         string
-	ContextLines            string
-	ContextLinesDesc        string
-	ContextOff              string
-	AttachmentTextLimit     string
-	AttachmentTextLimitDesc string
-	SendKey                 string
-	Redact                  string
-	RedactDesc              string
-	History                 string
-	HistoryDesc             string
-	ClearHistory            string
-	ClearHistoryDesc        string
-	ClearHistoryDone        string
-	ClearHistoryBusy        string
-	ClearTitle              string
-	ClearBody               string
-	ClearConfirm            string
+	Instructions        string
+	InstructionsDesc    string
+	InstructionsPH      string
+	BehaviourTitle      string
+	AutoRun             string
+	AutoRunDesc         string
+	RiskLow             string
+	RiskMedium          string
+	RiskHigh            string
+	MaxSteps            string
+	TargetLimit         string
+	ContextLines        string
+	ContextOffHint      string
+	ContextOff          string
+	AttachmentTextLimit string
+	SendKey             string
+	Redact              string
+	History             string
+	ClearHistory        string
+	ClearHistoryDesc    string
+	ClearHistoryDone    string
+	ClearHistoryBusy    string
+	ClearTitle          string
+	ClearBody           string
+	ClearConfirm        string
 
 	// External access.
 	MCPEnable          string
@@ -274,71 +288,86 @@ type AISettingsMessages struct {
 	MCPEnableDesc      string
 
 	MCPHostTerminals     string
-	MCPHostTerminalsDesc string
 	MCPHostToolsOn       string
 	MCPHostToolsNoHosts  string
 	MCPHostToolsNeedFull string
 
 	// The page's sections, in the order a reader sets external access up.
-	MCPSecConnect      string
-	MCPSecConnectVia   string
-	MCPSecPermissions  string
-	MCPSecScope        string
-	MCPSecService      string
-	MCPSecActivity     string
-	MCPRunningFmt      string
-	MCPViaHTTPShort    string
-	MCPViaStdioShort   string
-	AgentModeAllowAll  string
-	MCPPortInvalidRow  string
-	MCPPort            string
-	MCPPortDesc        string
-	MCPPortAutomatic   string
-	MCPPortInvalid     string
-	MCPListenFailedFmt string
-	MCPMode            string
-	MCPModeDesc        string
-	MCPModeObserve     string
-	MCPModeAsk         string
-	MCPEndpoint        string
-	MCPNotRunning      string
-	MCPOff             string
-	MCPCommand         string
-	MCPCopy            string
-	MCPCopyEntry       string
-	MCPEntryHintFmt    string
-	MCPCopied          string
-	MCPCopyFailed      string
-	MCPToken           string
-	MCPTokenDesc       string
-	MCPReset           string
-	MCPResetDone       string
-	MCPConfig          string
-	MCPConfigDesc      string
-	MCPCopyURL         string
-	MCPCopyToken       string
-	MCPAntigravityHint string
-	MCPClaudeHint      string
-	MCPCursorHint      string
-	MCPCodexHint       string
-	MCPCherryHint      string
-	MCPCodeBuddyHint   string
-	MCPDeepSeekHint    string
-	MCPOpenCodeHint    string
-	MCPPiHint          string
-	MCPQoderHint       string
-	MCPTraeHint        string
-	MCPVSCodeHint      string
-	MCPWindsurfHint    string
-	MCPWorkBuddyHint   string
-	MCPZCodeHint       string
-	MCPClientLabel     string
-	MCPPreviewHint     string
+	MCPSecConnect               string
+	MCPSecConnectVia            string
+	MCPSecPermissions           string
+	MCPSecScope                 string
+	MCPSecService               string
+	MCPSecActivity              string
+	MCPRunningFmt               string
+	MCPViaHTTPShort             string
+	MCPViaStdioShort            string
+	AgentModeAllowAll           string
+	MCPListenHost               string
+	MCPListenHostInvalidRow     string
+	MCPListenHostWarning        string
+	MCPListenHostRemoteURLFmt   string
+	MCPListenHostSpecificIPNote string
+	MCPPortInvalidRow           string
+	MCPPort                     string
+	MCPPortAutomatic            string
+	MCPPortInvalid              string
+	MCPListenFailedFmt          string
+	MCPMode                     string
+	MCPModeDesc                 string
+	MCPBlocklist                string
+	MCPBlocklistDesc            string
+	MCPBlocklistInvalid         string
+	MCPHostToolsSudoOnly        string
+	MCPQuietApproval            string
+	MCPQuietApprovalDesc        string
+	MCPApprovalWaiting          string
+	MCPApprovalWaitingBody      string
+	MCPModeObserve              string
+	MCPModeAsk                  string
+	MCPEndpoint                 string
+	MCPNotRunning               string
+	MCPOff                      string
+	MCPCommand                  string
+	MCPCopy                     string
+	MCPCopyEntry                string
+	MCPEntryHintFmt             string
+	MCPCopied                   string
+	MCPCopyFailed               string
+	MCPToken                    string
+	MCPTokenDesc                string
+	MCPReset                    string
+	MCPResetDone                string
+	MCPConfig                   string
+	MCPCopyURL                  string
+	MCPCopyToken                string
+	MCPAntigravityHint          string
+	MCPClaudeHint               string
+	MCPCursorHint               string
+	MCPCodexHint                string
+	MCPCherryHint               string
+	MCPCodeBuddyHint            string
+	MCPDeepSeekHint             string
+	MCPOpenCodeHint             string
+	MCPPiHint                   string
+	MCPQoderHint                string
+	MCPTraeHint                 string
+	MCPVSCodeHint               string
+	MCPWindsurfHint             string
+	MCPWorkBuddyHint            string
+	MCPZCodeHint                string
+	MCPClientLabel              string
+	MCPPreviewHint              string
 
 	MCPTransferDirectory       string
-	MCPTransferDirectoryDesc   string
 	MCPTransferDirectoryUnset  string
 	MCPTransferDirectoryChoose string
+	TransferPathEnter          string
+	TransferPathDesc           string
+	TransferPathAbsoluteFmt    string
+	TransferPathNotDirFmt      string
+	TransferPathChanged        string
+	TransferPathDuplicate      string
 
 	MCPModeAllowAll    string
 	MCPAllowAllTitle   string
@@ -349,6 +378,7 @@ type AISettingsMessages struct {
 	// Agents that work without the window (motty mcp-serve).
 	AgentsTitle              string
 	AgentsDescription        string
+	AgentMacUpgrade          string
 	AgentAllowAllBody        string
 	AgentAllowAllWarning     string
 	AgentMode                string
@@ -366,12 +396,13 @@ type AISettingsMessages struct {
 	AgentHostsFollow         string
 	AgentHostsAll            string
 	AgentHostsNoneDesc       string
-	AgentHostsView           string
+	AgentHostsSelect         string
 	AgentHostsClose          string
 	AgentHostsCountFmt       string
 	AgentHostsSearch         string
 	AgentHostsSearchCountFmt string
 	AgentHostsSearchEmpty    string
+	AgentHostsEmpty          string
 	AgentHostsSearchHint     string
 	AgentConfig              string
 	AgentConfigDesc          string

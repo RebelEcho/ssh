@@ -3,10 +3,13 @@ package workbench
 import (
 	"cmp"
 	"fmt"
+	"path"
+	"path/filepath"
 	"slices"
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/style"
 	"github.com/vivaui/viva/ui"
 	"motty/internal/sftpclient"
 )
@@ -249,17 +252,72 @@ func (state *State) declareTransferConflict(view *sftpView) {
 	prompt, m := &view.conflictPrompt, state.messages.Transfers
 	entry := state.transfers.capturedEntry(prompt.targets[0])
 	name, details := entry.title, entry.snapshot.UploadConflict
-	if details != nil && entry.snapshot.Recursive {
+	if entry.snapshot.Operation == sftpclient.OperationDownload && !entry.snapshot.Recursive {
+		name = filepath.Base(entry.snapshot.Destination)
+	} else if details != nil && details.MergeDirectory {
+		name = view.displayFilename(path.Base(details.RemotePath))
+	} else if details != nil && entry.snapshot.Recursive {
 		name = view.displayFilename(details.RemotePath)
+	} else if entry.snapshot.Archive != nil && entry.snapshot.ConflictPath != "" {
+		name = view.displayFilename(entry.snapshot.ConflictPath)
+	}
+	// Bulk answers only exist when the prompt speaks for more than one file of
+	// the same upload batch; a lone conflict offers the same three choices as
+	// the download conflict dialog.
+	others := len(prompt.targets) + len(prompt.pending) - 1
+	title, action := m.ConflictTitle, m.Replace
+	description := fmt.Sprintf(m.ConflictPromptFmt, name)
+	switch entry.snapshot.Conflict {
+	case sftpclient.DestinationRemoved:
+		title, action = m.DestinationRemoved, m.Recreate
+		description = fmt.Sprintf(m.RecreateFmt, name)
+	case sftpclient.DestinationChanged:
+		title = m.DestinationChanged
+		description = fmt.Sprintf(m.ReplaceChangedFmt, name)
+	default:
+		if details != nil && details.MergeDirectory {
+			title, action = m.FolderConflictTitle, m.MergeAndReplace
+			promptFmt := m.FolderMergeFmt
+			if entry.snapshot.Archive != nil {
+				promptFmt = m.BundleMergeFmt
+			}
+			description = fmt.Sprintf(promptFmt, name)
+		}
+		if others > 0 {
+			description = fmt.Sprintf(m.ConflictBatchPromptFmt, description, others)
+		}
+	}
+	actions := []components.ButtonAction{
+		{ID: hitTransferConflictCancel, Label: state.messages.Cancel, Variant: components.ButtonSecondary},
+	}
+	if others > 0 {
+		actions = append(actions,
+			components.ButtonAction{ID: hitTransferConflictSkipAll, Label: m.SkipAll, Variant: components.ButtonDefault},
+			components.ButtonAction{ID: hitTransferConflictReplaceAll, Label: m.ReplaceAll, Variant: components.ButtonDefault},
+		)
+	}
+	actions = append(actions, components.ButtonAction{ID: hitTransferConflictReplace, Label: action, Variant: components.ButtonDanger})
+	if canKeepBoth(entry) {
+		actions = append(actions, components.ButtonAction{ID: hitTransferConflictKeepBoth, Label: state.messages.SFTPDownloadKeepBoth, Variant: components.ButtonPrimary})
+	}
+
+	// Keep the entire conflict choice visible even when the translated
+	// batch actions need more room than the description.
+	theme := ui.PageTheme()
+	metrics := theme.Metrics
+	width := 2*(metrics.PadSurface+metrics.GapItem) + float32(len(actions)-1)*metrics.GapItem
+	button := components.BeginButton(ui.Canvas(), *theme, gfx.ID{}, gfx.Rect{}).Small()
+	for _, item := range actions {
+		width += max(style.DialogButtonMinWidth, button.SizeToFit(item.Label).BoundsWidth())
 	}
 	dialog := ui.Dialog(ui.DialogSpec{
-		Title:       m.ConflictTitle,
-		Description: fmt.Sprintf(m.ConflictPromptFmt, name, len(prompt.targets)),
-		Width:       560, Layer: dialogLayer + 2, Scope: dialogScope,
-		Header:  components.AlertDialogHeader(ui.PageTheme().Metrics),
+		Title:       title,
+		Description: description,
+		Width:       max(560, width), Layer: dialogLayer + 2, Scope: dialogScope,
+		Header:  components.AlertDialogHeader(metrics),
 		CloseID: hitTransferConflictCancel, InitialFocusID: hitTransferConflictCancel, NoClose: true,
 	})
-	if details != nil {
+	if details != nil && !details.MergeDirectory {
 		dialog.Body(func() {
 			files := state.messages.SFTPWindow
 			rows := [...][3]string{
@@ -282,17 +340,6 @@ func (state *State) declareTransferConflict(view *sftpView) {
 		})
 	}
 	dialog.Footer(func() {
-		actions := []components.ButtonAction{
-			{ID: hitTransferConflictCancel, Label: state.messages.Cancel, Variant: components.ButtonDefault},
-			{ID: hitTransferConflictSkipAll, Label: m.SkipAll, Variant: components.ButtonDefault},
-		}
-		if canKeepBoth(entry) {
-			actions = append(actions, components.ButtonAction{ID: hitTransferConflictKeepBoth, Label: state.messages.SFTPDownloadKeepBoth, Variant: components.ButtonDefault})
-		}
-		actions = append(actions,
-			components.ButtonAction{ID: hitTransferConflictReplaceAll, Label: m.ReplaceAll, Variant: components.ButtonDefault},
-			components.ButtonAction{ID: hitTransferConflictReplace, Label: m.Replace, Variant: components.ButtonPrimary},
-		)
 		state.dialogActionFooterSmall(actions...)
 	})
 }
@@ -313,6 +360,7 @@ func (state *State) clickTransferConflict(view *sftpView, id gfx.ID) bool {
 	case hitTransferConflictCancel:
 		view.conflictPrompt = transferBatch{}
 		view.invalidateDetached()
+		state.invalidateTransferDocks()
 	case hitTransferConflictSkipAll, hitTransferConflictReplaceAll, hitTransferConflictReplace, hitTransferConflictKeepBoth:
 		if len(view.conflictPrompt.pending) > 0 && view.worker != nil {
 			state.refreshSFTPTransfers(view)
@@ -349,6 +397,7 @@ func (state *State) clickTransferConflict(view *sftpView, id gfx.ID) bool {
 		// Conflicts that arrived after this prompt need their own choice.
 		state.showTransferConflict(view)
 		view.invalidateDetached()
+		state.invalidateTransferDocks()
 	default:
 		return false
 	}

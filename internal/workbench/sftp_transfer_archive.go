@@ -112,7 +112,7 @@ func (state *State) queueArchiveUpload(view *sftpView, localPath, remoteDir, nam
 	session, _ := state.sftpSession(view)
 	view.transferArchiveSeq++
 	sequence := view.transferArchiveSeq
-	view.status = fmt.Sprintf(state.messages.Tools.CompressRunningFmt, name)
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.Tools.CompressRunningFmt, name)}
 	view.errorText = ""
 	results, notify := make(chan transferUploadPack, 1), state.notifyForView(session, view)
 	view.transferUploadPacks = results
@@ -153,7 +153,7 @@ func (state *State) queuePackedUpload(session *Session, view *sftpView, pack tra
 		return
 	}
 	if pack.err != nil {
-		view.status = ""
+		view.status = sftpStatus{}
 		state.fileOpenPathReason(view.detached, state.messages.Tools.CompressFailedTitle, state.messages.Tools.CompressFailedFmt, pack.source, firstLines(pack.err.Error(), 3), components.ToastError)
 		return
 	}
@@ -171,7 +171,7 @@ func (state *State) queuePackedUpload(session *Session, view *sftpView, pack tra
 		sessionID: pack.sessionID, remote: true, archive: remotePath,
 		directory: pack.remoteDir, name: pack.name, tempDir: pack.tempDir,
 	}
-	view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, path.Base(remotePath))
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPQueuedFmt, path.Base(remotePath))}
 	view.errorText = ""
 	state.transfers.host = nil
 	state.openTransferCenterForQueued()
@@ -194,7 +194,7 @@ func (state *State) queueArchiveDownload(request sftpDownloadRequest) bool {
 	}
 	view.transferArchiveSeq++
 	sequence := view.transferArchiveSeq
-	view.status = fmt.Sprintf(state.messages.Tools.CompressRunningFmt, name)
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.Tools.CompressRunningFmt, name)}
 	view.errorText = ""
 	results, notify := make(chan transferRemotePack, 1), state.notifyForView(session, view)
 	view.transferRemotePacks = results
@@ -231,7 +231,7 @@ func (state *State) queuePackedDownload(session *Session, view *sftpView, pack t
 		return
 	}
 	if pack.err != nil {
-		view.status = ""
+		view.status = sftpStatus{}
 		reason := archiveCommandReason(state.messages.Tools, pack.output, pack.err, pack.remoteDir, pack.name, pack.archive)
 		state.fileOpenPathReason(view.detached, state.messages.Tools.CompressFailedTitle, state.messages.Tools.CompressFailedFmt, path.Join(pack.remoteDir, pack.name), reason, components.ToastError)
 		return
@@ -255,7 +255,7 @@ func (state *State) queuePackedDownload(session *Session, view *sftpView, pack t
 		sessionID: pack.sessionID, remote: false, archive: localPath,
 		remoteArchive: pack.archive, directory: pack.payload, name: pack.name, tempDir: localDir,
 	}
-	view.status = fmt.Sprintf(state.messages.SFTPQueuedFmt, pack.name)
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.SFTPQueuedFmt, pack.name)}
 	view.errorText = ""
 	state.transfers.host = nil
 	state.openTransferCenterForQueued()
@@ -325,7 +325,7 @@ func (state *State) startRemoteTransferExtract(view *sftpView, plan transferExtr
 	}
 	view.transferArchiveSeq++
 	sequence := view.transferArchiveSeq
-	view.status = fmt.Sprintf(state.messages.Tools.ExtractRunningFmt, plan.name)
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.Tools.ExtractRunningFmt, plan.name)}
 	results, notify := make(chan transferExtractOutcome, 1), state.notifyForView(session, view)
 	view.transferExtractOutcomes = results
 	command := transferExtractCommand(plan.archive, plan.directory, plan.name)
@@ -351,7 +351,7 @@ func (state *State) startLocalTransferExtract(view *sftpView, plan transferExtra
 	}
 	view.transferArchiveSeq++
 	sequence := view.transferArchiveSeq
-	view.status = fmt.Sprintf(state.messages.Tools.ExtractRunningFmt, plan.name)
+	view.status = sftpStatus{text: fmt.Sprintf(state.messages.Tools.ExtractRunningFmt, plan.name)}
 	results, notify := make(chan transferExtractOutcome, 1), state.notifyForView(session, view)
 	view.transferExtractOutcomes = results
 	go func() {
@@ -388,7 +388,7 @@ func (state *State) finishTransferExtract(session *Session, view *sftpView, outc
 	if outcome.tempDir != "" {
 		os.RemoveAll(outcome.tempDir)
 	}
-	view.status = ""
+	view.status = sftpStatus{}
 	if outcome.err != nil {
 		if errors.Is(outcome.err, context.Canceled) {
 			state.fileOpenNotice(view.detached, state.messages.SFTPCanceled, fmt.Sprintf(state.messages.Tools.ArchiveCanceledFmt, outcome.target), components.ToastInfo)
@@ -403,12 +403,12 @@ func (state *State) finishTransferExtract(session *Session, view *sftpView, outc
 		return
 	}
 	view.forgetListings()
-	view.refreshStatus = fmt.Sprintf(state.messages.Tools.ExtractDoneFmt, outcome.name, outcome.name)
+	view.refreshStatus = sftpStatus{text: fmt.Sprintf(state.messages.Tools.ExtractDoneFmt, outcome.name, outcome.name)}
 	if outcome.remote && view.path == path.Dir(outcome.target) {
 		state.listSFTP(view, view.path)
 	} else {
 		view.status = view.refreshStatus
-		view.refreshStatus = ""
+		view.refreshStatus = sftpStatus{}
 	}
 }
 

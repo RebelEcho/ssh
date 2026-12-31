@@ -5,6 +5,26 @@
 所有改动均为"加门 + 加条件"，没有删除/重写上游实现，因此以后 rebase 上游
 代码时冲突面最小。
 
+## 上游同步（2026-12-31）
+
+本 fork 已合并上游 **v0.5.22**（`5b7db07c`，v0.5.22-6）到 `main`。
+
+- Viva 钉随上游 tests.yml 同步到 `a36caca6`。
+- 上游把更新管理从「关于」页拆成独立的「更新」设置分类（更新源、自动检查、自动下载、
+  更新日志）。`noupdates` 构建把整个分类从导航、搜索和绘制里去掉；内嵌的
+  `docs/releases/*.md` 由 `docs/releases/releases_off.go`（`//go:build noupdates`）换成空
+  文件系统，否则历史发布说明里的 “Check for Updates / 检查更新” 会进入定制二进制。
+- 搜索索引里的 `GitHub Releases dl.motty.page` 搜索词挪到 `updateSearchHint`
+  （`features_updates_on.go` / `_off.go`）。
+- 上游新增俄语 catalog，已同步门控更新/社区文案并补上 fork 的关于页字段；俄语里
+  `Report a problem` 与上游 `Report an issue` 用了不同措辞以免搜索索引重复。
+- 上游原生压缩传输（`sftpCompressFolders` 与压缩上传/下载菜单）与 fork 的
+  「文件夹传输自动压缩打包」管线并存，各自默认关闭；两条都开时 fork 的设置优先。
+- 关于页只剩版本信息 / 社区 / 项目三组加 fork 自己的事实与链接；`noupdates` 不再需要
+  关于页的更新门。
+- 环境备注：Go 1.27.4 的链接器在本机构建 `viva-cli` 时 panic（`bad alignment value`），
+  用 `GOTOOLCHAIN=go1.26.12` 构建 `viva-cli` 与 `motty.exe` 即可。
+
 ## 上游同步（2026-12-18）
 
 本 fork 已 rebase 到上游 **0.4.91**（tag `v0.4.91`，`a4603b30`；7 个定制提交全部重放）。

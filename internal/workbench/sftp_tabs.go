@@ -30,6 +30,33 @@ func (state *State) pinnedSFTPTabVisible() bool {
 	return state.sftpPinnedTab || state.sftpPinnedTabRevealed && state.pinnedSFTPCount() > 0
 }
 
+// fileTransferCause names what is asking for the File transfer workspace.
+type fileTransferCause uint8
+
+const (
+	// fileTransferAfterTabClose is a closed tab: the page behind it takes the
+	// front, and the pinned File transfer tab only stays in the window bar.
+	fileTransferAfterTabClose fileTransferCause = iota
+	// fileTransferByUser is the user asking for the workspace from a session,
+	// host, toolbar, command palette or the pinned tab itself.
+	fileTransferByUser
+)
+
+// shouldOpenFileTransferWindow reports whether the File transfer workspace
+// should be opened in its standalone window. Closing a tab never opens it, even
+// with "Show file transfer tab by default" on and the last tab gone: pinning
+// keeps a tab in the bar, it is not a request to pop the workspace out (#3510).
+// Only a user request opens the window, and one already open is presented by
+// the caller rather than opened a second time.
+func shouldOpenFileTransferWindow(pinnedDefault bool, remainingTabs int, windowOpen bool, cause fileTransferCause) bool {
+	if cause == fileTransferAfterTabClose {
+		// Neither the setting nor tabs still open make a close a window request;
+		// with tabs left the neighbour takes over, and the pinned tab stays put.
+		return false
+	}
+	return !windowOpen
+}
+
 // pinnedSFTPClosable reports whether the top-bar File transfer tab offers its
 // close button. A visible tab is always closable, whether it is shown by
 // default, revealed by entry, or empty.
@@ -84,6 +111,8 @@ func (state *State) confirmCloseAllSFTPTabs() {
 		submit:      m.CloseAllConfirm,
 		danger:      true,
 		run: func(state *State, _ *formDialog) string {
+			// Returning to the terminal refreshes its files only after the modal is gone.
+			state.closeModal()
 			state.closeAllSFTPTabs()
 			return ""
 		},
@@ -307,10 +336,6 @@ func (state *State) closeSFTPTabForSource(sessionID uint32) {
 	}
 }
 
-func (state *State) syncSFTPTabs() {
-	state.rebuildFileTabOptions()
-}
-
 func (state *State) rebuildFileTabOptions() {
 	total := state.documentTabCount()
 	if cap(state.fileTabOptions) < total {
@@ -428,17 +453,22 @@ func (state *State) declareSFTPWorkspaceIn(w *sftpWindow, bounds gfx.Rect) {
 	w.ui.size = gfx.Size{Width: bounds.Width, Height: bounds.Height}
 	w.ui.bounds = bounds
 	w.ui.body = gfx.Rect{}
-	w.ui.panes = [2]sftpWindowScratch{}
+	w.ui.panes[0] = sftpWindowScratch{buttons: w.ui.panes[0].buttons[:0]}
+	w.ui.panes[1] = sftpWindowScratch{buttons: w.ui.panes[1].buttons[:0]}
 	ui.Part(fileTabPart)
 	ui.Column().Absolute().Left(bounds.X).Top(bounds.Y).Width(bounds.Width).Height(bounds.Height).
-		Clip().Background(state.sftpPaneListBg()).Children(func() {
+		Clip().Background(w.workspaceGround()).Children(func() {
 		state.declareSFTPTabContent(w, bounds)
 	})
+	dialogBounds := bounds
+	if w.detached {
+		dialogBounds = ui.PageBounds()
+	}
 	if btab := w.openBookmarkTab(); btab != nil {
 		w.placeBrowserForTab(btab).declareBookmarkDialog()
 	}
 	if dtab := w.openDialogTab(); dtab != nil {
-		state.declareSFTPDialog(bounds, dtab.view)
+		state.declareSFTPDialog(dialogBounds, dtab.view)
 	}
 	w.declareConfirmations()
 	w.declarePlacesMenu()
@@ -446,7 +476,9 @@ func (state *State) declareSFTPWorkspaceIn(w *sftpWindow, bounds gfx.Rect) {
 	w.declareSubtabContextMenu()
 	w.declareWindowMenu()
 	w.declareHeaderMenus(&w.ui.headerAnchor)
-	state.declareSFTPFileProperties(bounds, &w.fileProperties)
+	w.declareDisplaySettingsPopovers()
+	w.declareContainerMenu()
+	state.declareSFTPFileProperties(dialogBounds, &w.fileProperties)
 }
 
 func (state *State) declareSFTPTabContent(w *sftpWindow, bounds gfx.Rect) {
@@ -482,6 +514,40 @@ func (state *State) paintSFTPTab(canvas *gfx.Canvas, bounds gfx.Rect) {
 	w.paintTabDetails(canvas, bounds)
 }
 
+// sftpTooltipHitInside reports whether the hit whose tooltip the SFTP
+// workspace would paint lies inside the workspace bounds. The hover tooltip
+// reads every hit in the canvas, so without this check a titlebar or assistant
+// panel button would be clamped to the narrower SFTP viewport and its tooltip
+// would appear beside the icon instead of under it.
+func (state *State) sftpTooltipHitInside(canvas *gfx.Canvas, bounds gfx.Rect) bool {
+	id := canvas.Hovered()
+	if disabled := canvas.HoveredDisabled(); !disabled.IsZero() {
+		id = disabled
+	}
+	if id.IsZero() && state.sftpWorkspace != nil {
+		id = state.sftpWorkspace.ui.tooltip.Holding()
+	}
+	if id.IsZero() {
+		id = canvas.FocusVisible()
+	}
+	if id.IsZero() {
+		return false
+	}
+	hits := canvas.Hits()
+	for index := len(hits) - 1; index >= 0; index-- {
+		hit := hits[index]
+		if hit.ID != id || hit.Block {
+			continue
+		}
+		if hit.Hint == "" {
+			return false
+		}
+		center := gfx.Point{X: hit.Bounds.X + hit.Bounds.Width/2, Y: hit.Bounds.Y + hit.Bounds.Height/2}
+		return pointInRect(center.X, center.Y, bounds)
+	}
+	return false
+}
+
 func (w *sftpWindow) paintTabDetails(canvas *gfx.Canvas, bounds gfx.Rect) {
 	state := w.owner
 	for side := range 2 {
@@ -502,7 +568,9 @@ func (w *sftpWindow) paintTabDetails(canvas *gfx.Canvas, bounds gfx.Rect) {
 		w.paintForeignDrag(canvas)
 	}
 	w.notices.paintAt(canvas, state.Theme(), bounds, state.toastPlacement.position())
-	w.ui.tooltip.Paint(canvas, state.Theme(), bounds, components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap}, components.HoverTooltipDelay)
+	if !w.detached && state.sftpTooltipHitInside(canvas, bounds) {
+		w.ui.tooltip.Paint(canvas, state.Theme(), bounds, components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap}, components.HoverTooltipDelay)
+	}
 	if !w.pendingFocus.IsZero() {
 		canvas.RequestFocus(w.pendingFocus)
 		w.pendingFocus = gfx.ID{}
@@ -540,6 +608,12 @@ func (state *State) sftpTabKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 	w := state.activeSFTPWindow()
 	if w == nil {
 		return gfx.EventResult{}, false
+	}
+	if event.Key == gfx.KeyF2 && !event.Release && !event.Repeat && event.Modifiers == 0 {
+		if w.containerMenu.open {
+			return gfx.EventResult{}, false
+		}
+		return w.key(event), true
 	}
 	if w.localListBlocked() || w.drag.active || w.drag.armed || w.subtabDrag.active || w.subtabDrag.armed {
 		return w.key(event), true

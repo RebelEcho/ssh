@@ -1,12 +1,15 @@
 package workbench
 
 import (
+	"archive/zip"
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
@@ -101,9 +104,10 @@ func TestImportSnippetsFromTextFile(t *testing.T) {
 		return []string{path}, nil
 	}
 	state.importSnippets()
-	if len(requested.Filters) != 2 ||
+	if len(requested.Filters) != 3 ||
 		requested.Filters[0].Name != state.messages.Tools.SnippetJSONFilter || requested.Filters[0].Pattern != "*.json" ||
-		requested.Filters[1].Name != state.messages.Tools.SnippetTextFilter || requested.Filters[1].Pattern != "*.txt" {
+		requested.Filters[1].Name != state.messages.Tools.SnippetTextFilter || requested.Filters[1].Pattern != "*.txt" ||
+		requested.Filters[2].Name != state.messages.Tools.SnippetXshellFilter || requested.Filters[2].Pattern != "*.qblx;*.qbl" {
 		t.Fatalf("picker filters = %+v", requested.Filters)
 	}
 	if len(state.snippets.list) != 2 {
@@ -137,13 +141,77 @@ func TestImportSnippetsFromTextFile(t *testing.T) {
 	}
 }
 
+func TestImportSnippetsFromXshellArchive(t *testing.T) {
+	_, options := newWorld(t)
+	state := newTestState(t, options)
+	qbl := "[Info]\r\nVersion=8.2\r\nCount=3\r\n[QuickButton]\r\n" +
+		"Button_0_Name=List files\r\nButton_0_Type=1\r\nButton_0_Action=ls -l\\r\\n\r\n" +
+		"Button_1_Name=Disk usage\r\nButton_1_Type=1\r\nButton_1_Action=df -h\r\n" +
+		"Button_2_Name=Menu action\r\nButton_2_Type=0\r\nButton_2_Action=Copy\r\n"
+	units := utf16.Encode([]rune(qbl))
+	data := []byte{0xff, 0xfe}
+	for _, unit := range units {
+		data = append(data, byte(unit), byte(unit>>8))
+	}
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	entry, err := writer.Create("/Ops/Web/commands.qbl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "commands.qblx")
+	if err := os.WriteFile(path, archive.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var requested app.OpenFileOptions
+	state.options.OpenFiles = func(opts app.OpenFileOptions) ([]string, error) {
+		requested = opts
+		return []string{path}, nil
+	}
+	state.importSnippets()
+	if len(requested.Filters) != 3 {
+		t.Fatalf("picker filters = %+v", requested.Filters)
+	}
+	if len(state.snippets.list) != 2 {
+		t.Fatalf("snippets after Xshell import = %+v, want 2", state.snippets.list)
+	}
+	listFiles := state.snippets.list[0]
+	if listFiles.Name != "List files" || listFiles.Command != "ls -l" || listFiles.Group != "Ops/Web" || !listFiles.Run {
+		t.Fatalf("imported List files = %+v", listFiles)
+	}
+	diskUsage := state.snippets.list[1]
+	if diskUsage.Name != "Disk usage" || diskUsage.Command != "df -h" || diskUsage.Group != "Ops/Web" || diskUsage.Run {
+		t.Fatalf("imported Disk usage = %+v", diskUsage)
+	}
+	wantNotice := fmt.Sprintf(state.messages.Tools.SnippetImportResultFmt, 2, 1)
+	foundNotice := false
+	for _, notice := range state.fileNotices.items {
+		if notice.kind == components.ToastWarning && notice.detail == wantNotice {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("Xshell import showed no result notice %q: %+v", wantNotice, state.fileNotices.items)
+	}
+	restarted := newTestState(t, options)
+	if got := restarted.snippets.list[snippetIndexByName(restarted, "List files")].Group; got != "Ops/Web" {
+		t.Fatalf("restarted group = %q, want Ops/Web", got)
+	}
+}
+
 func TestExportSnippetsRoundTrips(t *testing.T) {
 	_, options := newWorld(t)
 	chord := keymap.Chord{Modifiers: keymap.Primary | gfx.ModifierShift, Char: 'k'}
 	seedSnippets(t, options,
 		snippet{
-			Name: "Tail logs", Command: "tail -f /var/log/syslog\nls", Group: "Ops/Web",
-			Run: false, Lines: true, Shortcut: chord, Icon: snippetIconServer,
+			Name: "Tail logs", Command: "tail -f /var/log/syslog\nls", Group: "Ops/Web", BoundHost: "saved-host",
+			Run: false, Lines: true, NoBarHint: true, Shortcut: chord, Icon: snippetIconServer,
 		},
 		snippet{Name: "Uptime", Command: "uptime", Run: true},
 	)
@@ -247,5 +315,32 @@ func TestSnippetTransferMenuOffersImportAndExport(t *testing.T) {
 		if !strings.Contains(texts, label) {
 			t.Fatalf("menu label %q missing from texts:\n%s", label, texts)
 		}
+	}
+}
+
+func TestSnippetNoteExchangeAndRestart(t *testing.T) {
+	_, options := newWorld(t)
+	state := newTestState(t, options)
+	parsed, err := snippetimport.Parse([]byte(`{"format":"motty-snippets","version":1,"snippets":[
+		{"name":"Clock","command":"date","note":"用途\n来源 {{docs}}"},
+		{"name":"Legacy","command":"uptime"},
+		{"name":"Duplicate","command":"date","note":"different note"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added, skipped := state.applySnippetImport(parsed); added != 2 || skipped != 1 {
+		t.Fatalf("imported %d, skipped %d", added, skipped)
+	}
+	reopened := newTestState(t, options)
+	path := filepath.Join(t.TempDir(), "motty-snippets.json")
+	reopened.options.SaveFile = func(app.SaveFileOptions) (string, error) { return path, nil }
+	reopened.exportSnippets()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(data, []byte(`"note"`)) != 1 || !bytes.Contains(data, []byte(`"note": "用途\n来源 {{docs}}"`)) {
+		t.Fatalf("lost note or added one to a legacy entry: %s", data)
 	}
 }

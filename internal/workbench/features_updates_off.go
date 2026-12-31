@@ -12,3 +12,7 @@
 package workbench
 
 const updatesDisabled = true
+
+// updateSearchHint is the search hint for the update row; a noupdates build
+// carries no feed keyword.
+const updateSearchHint = ""

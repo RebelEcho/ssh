@@ -41,6 +41,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -205,6 +206,12 @@ type Client struct {
 	arcCookie    *sec.AutoReconnectCookie // set when server sends ARC_SC_PRIVATE_PACKET
 	clientRandom [32]byte                 // preserved for HMAC verifier on reconnect
 
+	// serverErrorInfo is the Set Error Info code the server reported in a
+	// running session, zero until one arrives. The server sends it right
+	// before ending the connection, so it names why the connection ends
+	// instead of reporting the close that follows as a transport failure.
+	serverErrorInfo atomic.Uint32
+
 	// Dynamic virtual channels (DRDYNVC)
 	dvc          *dvc.Handler
 	onDynChannel func(name string, ch *dvc.DynChannel)
@@ -242,9 +249,10 @@ type Client struct {
 	pendingMonitors []disp.MonitorLayout // queued multi-monitor resize (nil = none)
 
 	// Share session
-	shareID    atomic.Uint32
-	serverCaps uint32 // bitfield of cap types advertised by server (bit N = type N)
-	serverBpp  int    // server's advertised color depth (15, 16, 24, 32)
+	shareID          atomic.Uint32
+	serverCaps       uint32        // bitfield of cap types advertised by server (bit N = type N)
+	serverInputFlags atomic.Uint32 // TS_INPUT_CAPABILITYSET; updated on each activation
+	serverBpp        int           // server's advertised color depth (15, 16, 24, 32)
 	// toggleFlags is which of the client's lock keys are on (pdu.SyncCapsLock and
 	// its kind), reported by every INPUT_SYNCHRONIZE the client sends.
 	toggleFlags atomic.Uint32
@@ -261,6 +269,33 @@ type Client struct {
 	// redirections counts how many redirections the current chain followed.
 	redirection  *pdu.RedirectInfo
 	redirections int
+	// redirectAnswers is what Options.AskRedirectPassword answered for each
+	// account, and redirectRefusals the error it ended with, both keyed by
+	// RedirectAccountKey so an account is asked about once however often its
+	// credentials are read and however the server spells it: by every NLA
+	// probe, the TLS-only fallback, and the reconnections of a session that a
+	// redirection keeps sending there (Motty addition).
+	redirectAnswers  map[string]redirectAnswer
+	redirectRefusals map[string]error
+	// chainDomain and chainUser, when chained, are the account the connection
+	// a redirection came from logged on as: what a redirection leaves out
+	// comes from it, not from Options, as FreeRDP keeps the account an
+	// earlier hop set (Motty addition).
+	// chainPassword, when chainHasPassword, is the password a redirection
+	// sent for that account, which a later one that sends none goes on with.
+	chainDomain, chainUser string
+	chained                bool
+	chainPassword          string
+	chainHasPassword       bool
+	// askedPassword says the last credentials() gave a password the user was
+	// asked for a redirected account, so its refusal names that account:
+	// askedDomain\askedUser, spelled as it was asked.
+	askedPassword          bool
+	askedDomain, askedUser string
+	// sentPassword says the last credentials() gave a password a redirection
+	// sent that is neither the user's own nor an answer the user gave, so its
+	// refusal is not the user's (see ownerOfSent).
+	sentPassword bool
 
 	// Reusable send buffer (zero allocs in steady state)
 	sendBuf []byte
@@ -326,6 +361,7 @@ type Client struct {
 	onDisconnect             func(error)
 	onReconnecting           func()
 	onReconnected            func()
+	onClipboardOfferChanged  func()
 	onClipboardUpdate        func(hasText, hasImage, hasFiles bool)
 	onClipboardText          func(text string)
 	onClipboardImage         func(pngData []byte)
@@ -336,17 +372,31 @@ type Client struct {
 	// outputSuppressed says the server was told to stop sending picture
 	// updates because nobody is looking at the desktop.
 	outputSuppressed atomic.Bool
+	// outputWanted is the owner's latest request; it is applied once the
+	// connection is active and not reactivating.
+	outputWanted atomic.Bool
+	outputSyncMu sync.Mutex
+
+	// The server's Demand Active General Capability Set declares whether it
+	// accepts Refresh Rect and Suppress Output PDUs (MS-RDPBCGR 2.2.7.1.1).
+	// Both default to supported until a Demand Active says otherwise.
+	refreshRectUnsupported    atomic.Bool
+	suppressOutputUnsupported atomic.Bool
+	// reactivating is set from Deactivate All until the new activation's
+	// capabilities and finalization complete (MS-RDPBCGR 1.3.1.3).
+	reactivating atomic.Bool
 
 	// Control
 	done            chan struct{}
 	receiveLoopDone chan struct{} // closed when receiveLoop exits
 	closeMu         sync.Mutex
 	closed          bool
-	reconnecting    bool // true while reconnectLoop is running
-	// closeRequested records that the owner closed the client while it was
-	// reconnecting, which Close cannot end from the outside: the reconnecting
-	// path ends the client when its attempt returns, and reports nothing.
-	closeRequested bool
+	// Motty: while connecting or reconnecting, the attempt owns the TLS
+	// wrapper and channel handlers. Close can cancel the dial or interrupt
+	// the raw socket, but leaves cleanup to that attempt.
+	connecting   bool
+	reconnecting bool
+	cancelDial   context.CancelFunc
 }
 
 // NewClient creates a new RDP client with the given options
@@ -377,15 +427,60 @@ func NewClient(opts *Options) (*Client, error) {
 	}, nil
 }
 
-// dialConn opens the transport with Options.Dial (Motty divergence), or TCP.
-func (c *Client) dialConn(addr string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if c.opts.Dial != nil {
-		return c.opts.Dial(ctx, "tcp", addr)
+// Motty: TLS closes its underlying socket after writing close_notify. A
+// concurrent cancellation must still be able to interrupt that write, even
+// over a forwarded connection that does not support write deadlines.
+type clientTransport struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (t *clientTransport) Close() error {
+	if t.closed.Swap(true) {
+		return nil
 	}
-	var d net.Dialer
-	return d.DialContext(ctx, "tcp", addr)
+	return t.Conn.Close()
+}
+
+// dialConn opens and adopts one transport (Motty divergence). Close and
+// adoption must agree on who shuts the socket, even when Dial ignores ctx.
+func (c *Client) dialConn(addr string) error {
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		return ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	c.cancelDial = cancel
+	c.closeMu.Unlock()
+	defer cancel()
+
+	dial := c.opts.Dial
+	if dial == nil {
+		var d net.Dialer
+		dial = d.DialContext
+	}
+	conn, err := dial(ctx, "tcp", addr)
+	c.closeMu.Lock()
+	c.cancelDial = nil
+	if c.closed {
+		c.closeMu.Unlock()
+		if err == nil {
+			conn.Close()
+		}
+		return ErrClosed
+	}
+	if err == nil {
+		conn = &clientTransport{Conn: conn}
+		c.conn = conn
+	}
+	c.closeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	c.tlsConn, c.tlsCert = nil, nil
+	c.tpktConn = tpkt.NewConn(conn, c.logTpkt)
+	return nil
 }
 
 // maxRedirections bounds how many Server Redirection PDUs one connection
@@ -402,7 +497,30 @@ const maxRoutingToken = 239
 // named, which is how GNOME Remote Desktop's remote login hands a client from
 // the system daemon to the user's session (MS-RDPBCGR 2.2.13.1, 3.2.5.2.2).
 func (c *Client) Connect() error {
+	c.closeMu.Lock()
+	if c.closed {
+		c.closeMu.Unlock()
+		return ErrClosed
+	}
+	if c.connecting || c.reconnecting || c.State() == StateConnected {
+		c.closeMu.Unlock()
+		return fmt.Errorf("%w: already connecting or connected", ErrConnectionFailed)
+	}
+	c.connecting = true
+	c.closeMu.Unlock()
+
+	if err := c.connectFresh(); err != nil {
+		if c.endAttempt() {
+			return ErrClosed
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Client) connectFresh() error {
 	c.redirections = 0
+	c.chained, c.chainHasPassword, c.chainPassword = false, false, ""
 	return c.connectFollowing()
 }
 
@@ -431,6 +549,7 @@ func (c *Client) connectFollowing() error {
 		}
 		c.logRedirection(redirect.Info)
 		c.resetForReconnect()
+		c.chainFrom()
 		c.redirection = redirect.Info
 	}
 }
@@ -451,24 +570,154 @@ func (c *Client) targetAddr() string {
 	return net.JoinHostPort(c.targetHost(), strconv.Itoa(c.opts.Port))
 }
 
-// credentials are the account the connection in flight authenticates with:
-// the ones the redirection supplies, else Options. A redirection without a
-// domain leaves the domain the user gave.
-func (c *Client) credentials() (domain, username, password string) {
-	if c.redirection == nil {
-		return c.opts.Domain, c.opts.Username, c.opts.Password
+// chainFrom records the account of the connection in flight, and the password
+// a redirection sent for it, for the redirection that connection is left for.
+func (c *Client) chainFrom() {
+	domain, username := c.account()
+	switch {
+	case c.redirection != nil && c.redirection.Flags&pdu.LBPassword != 0:
+		c.chainPassword = redirectPassword(c.redirection)
+		c.chainHasPassword = c.chainPassword != ""
+	case c.chained && c.chainHasPassword && c.chainAccount(domain, username):
+		// The account goes on, and the password sent for it with it.
+	default:
+		c.chainHasPassword, c.chainPassword = false, ""
 	}
-	domain = c.opts.Domain
+	c.chainDomain, c.chainUser, c.chained = domain, username, true
+}
+
+// account is the account the connection in flight authenticates as: the
+// domain and user name the redirection supplies, and for those it leaves out
+// the account of the connection it came from, at first the user's own
+// (Motty: upstream sent no user name then).
+func (c *Client) account() (domain, username string) {
+	domain, username = c.opts.Domain, c.opts.Username
+	if c.redirection == nil {
+		return domain, username
+	}
+	if c.chained {
+		domain, username = c.chainDomain, c.chainUser
+	}
 	if c.redirection.Flags&pdu.LBDomain != 0 {
 		domain = c.redirection.Domain
 	}
 	if c.redirection.Flags&pdu.LBUsername != 0 {
 		username = c.redirection.Username
 	}
-	if c.redirection.Flags&pdu.LBPassword != 0 {
-		password = redirectPassword(c.redirection)
+	return domain, username
+}
+
+// credentials are account() and its password: the redirection's when it
+// sends one; the user's own while the account is still the user's, as a broker
+// that sends the client on after NLA usually names no password; and for an
+// account the redirection names instead, the one Options.AskRedirectPassword
+// gives, never the user's (Motty: upstream sent an empty password whenever the
+// redirection named none). Another spelling of the user's account (CORP\alice
+// for alice, a UPN for a NetBIOS name) counts as another account: whether it
+// is the same one cannot be told from the names, so the user is asked.
+// ownerOfSent records whose password a redirection sent for domain\username,
+// so that its refusal is put to the right one: the user's own password sent
+// back is the user's, an answer the user gave for the account sent back is
+// that answer, and anything else is the redirection's, which asking the user
+// again cannot fix.
+type redirectAnswer struct {
+	domain, username, password string
+}
+
+// RedirectAccountKey returns the key under which answers, refusals and
+// retries for an account a redirection names are kept: its domain and user
+// name without regard to case, since the server may spell them differently on
+// each hop. It is for maps, not display.
+func RedirectAccountKey(domain, username string) string {
+	return strings.ToLower(domain) + `\` + strings.ToLower(username)
+}
+
+func (c *Client) ownerOfSent(domain, username, password string) {
+	// An answer first: the user may have typed the same password for another
+	// account, and its refusal is that account's, not the user's own.
+	if asked, ok := c.answeredFor(domain, username, password); ok {
+		c.askedPassword = true
+		c.askedDomain, c.askedUser = asked.domain, asked.username
+		return
 	}
-	return domain, username, password
+	// The user's own password sent back is theirs only for their own
+	// account: another account that happens to use the same password is
+	// still the redirection's, and its refusal must not be put to the user.
+	if password != "" && password == c.opts.Password && c.ownAccount(domain, username) {
+		return
+	}
+	c.sentPassword = true
+}
+
+// answeredFor finds the answer the user gave for domain\username, as it was
+// asked, when that answer is password,.
+func (c *Client) answeredFor(domain, username, password string) (redirectAnswer, bool) {
+	answer, ok := c.redirectAnswers[RedirectAccountKey(domain, username)]
+	return answer, ok && answer.password == password
+}
+
+// chainAccount reports whether domain\username is the account an earlier
+// redirection sent a password for, spelled in any case.
+func (c *Client) chainAccount(domain, username string) bool {
+	return strings.EqualFold(domain, c.chainDomain) && strings.EqualFold(username, c.chainUser)
+}
+
+// ownAccount reports whether domain\username is the user's own account, as
+// Options names it.
+func (c *Client) ownAccount(domain, username string) bool {
+	return strings.EqualFold(domain, c.opts.Domain) && strings.EqualFold(username, c.opts.Username)
+}
+
+func (c *Client) credentials() (domain, username, password string, err error) {
+	domain, username = c.account()
+	c.askedPassword, c.sentPassword = false, false
+	switch {
+	case c.redirection == nil:
+		return domain, username, c.opts.Password, nil
+	case c.redirection.Flags&pdu.LBPassword != 0 && redirectPassword(c.redirection) != "":
+		// A field that is no password as text (a cookie for RDSTLS) counts as
+		// none, as chainFrom counts it.
+		password = redirectPassword(c.redirection)
+		c.ownerOfSent(domain, username, password)
+		return domain, username, password, nil
+	case c.chained && c.chainHasPassword && c.chainAccount(domain, username):
+		// An earlier redirection sent this account's password.
+		c.ownerOfSent(domain, username, c.chainPassword)
+		return domain, username, c.chainPassword, nil
+	case c.ownAccount(domain, username):
+		return domain, username, c.opts.Password, nil
+	case c.selectedProtocol == x224.ProtocolRDSTLS:
+		// The redirection's cookie has authenticated the session: there is
+		// no password left to ask the user for.
+		return domain, username, "", nil
+	case c.opts.AskRedirectPassword == nil:
+		return domain, username, "", nil
+	}
+	key := RedirectAccountKey(domain, username)
+	if err := c.redirectRefusals[key]; err != nil {
+		return domain, username, "", err
+	}
+	answer, ok := c.redirectAnswers[key]
+	if !ok {
+		var err error
+		if answer.password, err = c.opts.AskRedirectPassword(domain, username); err != nil {
+			// Fatal: no NLA probe or TLS-only fallback runs, each of which
+			// would read the credentials, and so ask, again.
+			err = fmt.Errorf("%w: password for the redirected account: %w: %w", ErrAuthFailed, nla.ErrCredentialsFatal, err)
+			if c.redirectRefusals == nil {
+				c.redirectRefusals = map[string]error{}
+			}
+			c.redirectRefusals[key] = err
+			return domain, username, "", err
+		}
+		answer.domain, answer.username = domain, username
+		if c.redirectAnswers == nil {
+			c.redirectAnswers = map[string]redirectAnswer{}
+		}
+		c.redirectAnswers[key] = answer
+	}
+	c.askedPassword, c.askedDomain, c.askedUser = true, answer.domain, answer.username
+	return domain, username, answer.password, nil
 }
 
 // redirectionHoldsCookie reports whether the redirection in flight carries its
@@ -482,7 +731,7 @@ func (c *Client) redirectionHoldsCookie() bool {
 // reference clients do for a redirection that holds its password as a cookie.
 func (c *Client) rdstlsAuth() error {
 	c.logNla.LogAttrs(context.Background(), slog.LevelInfo, "RDSTLS authentication")
-	domain, username, _ := c.credentials()
+	domain, username := c.account()
 	err := rdstls.Authenticate(c.tlsConn, c.logNla, rdstls.Credentials{
 		RedirectionGUID: c.redirection.RedirectionGUID,
 		Username:        username,
@@ -494,7 +743,8 @@ func (c *Client) rdstlsAuth() error {
 		return nil
 	}
 	if errors.Is(err, rdstls.ErrRefused) {
-		return fmt.Errorf("%w: RDSTLS: %w", ErrAuthFailed, err)
+		// The cookie is the redirection's, never the user's password.
+		return fmt.Errorf("%w: %w: RDSTLS: %w", ErrAuthFailed, ErrRedirectPasswordRefused, err)
 	}
 	return fmt.Errorf("%w: RDSTLS: %w", ErrNegotiationFailed, err)
 }
@@ -544,32 +794,27 @@ func (c *Client) logRedirection(ri *pdu.RedirectInfo) {
 // connect establishes the connection; see Connect for the redirections.
 func (c *Client) connect() error {
 	c.setState(StateConnecting)
+	c.serverErrorInfo.Store(0)
 
 	// Step 1: TCP connection
 	addr := c.targetAddr()
 	c.log.LogAttrs(context.Background(), slog.LevelInfo, "connecting", slog.String("addr", addr))
 
-	conn, err := c.dialConn(addr)
-	if err != nil {
+	if err := c.dialConn(addr); err != nil {
 		return fmt.Errorf("%w: %v", ErrConnectionFailed, err)
 	}
-	c.conn = conn
-	c.tpktConn = tpkt.NewConn(conn, c.logTpkt)
 
 	// Step 2: X.224 Connection Request with RDP negotiation.
 	c.setState(StateX224Negotiation)
 	if err := c.negotiateX224WithFallback(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 	if c.selectedProtocol == x224.ProtocolRDP && c.opts.Security != SecurityStandard {
 		if c.opts.Security != SecurityNegotiate || !c.opts.StandardSecurityFallback {
-			c.abandonAttempt()
 			return fmt.Errorf("%w: %w", ErrNegotiationFailed, ErrStandardSecurityOnly)
 		}
 	}
 	if c.selectedProtocol != x224.ProtocolRDP && c.opts.Security == SecurityStandard {
-		c.abandonAttempt()
 		return fmt.Errorf("%w: standard RDP security was requested, but the server selected %s", ErrNegotiationFailed, x224.ProtocolName(c.selectedProtocol))
 	}
 
@@ -579,7 +824,6 @@ func (c *Client) connect() error {
 		c.setState(StateTLSHandshake)
 		if err := c.upgradeTLS(); err != nil {
 			if errors.Is(err, ErrCertificateRejected) {
-				c.abandonAttempt()
 				return err
 			}
 			if c.selectedProtocol == x224.ProtocolHybrid {
@@ -597,16 +841,13 @@ func (c *Client) connect() error {
 						tlsFallbackOK = true
 						break
 					} else if errors.Is(reconnErr, ErrCertificateRejected) {
-						c.abandonAttempt()
 						return reconnErr
 					}
 				}
 				if !tlsFallbackOK {
-					c.abandonAttempt()
 					return err
 				}
 			} else {
-				c.abandonAttempt()
 				return err
 			}
 		}
@@ -617,7 +858,6 @@ func (c *Client) connect() error {
 	if c.selectedProtocol == x224.ProtocolRDSTLS {
 		c.setState(StateAuthentication)
 		if err := c.rdstlsAuth(); err != nil {
-			c.abandonAttempt()
 			return err
 		}
 	}
@@ -658,7 +898,6 @@ func (c *Client) connect() error {
 						slog.String("tls", leg.name), slog.Int("credsspVersion", csvVer))
 					if reconnErr := c.reconnectWithTLS(x224.ProtocolSSL|x224.ProtocolHybrid, leg.hello, leg.minVer, leg.maxVer); reconnErr != nil {
 						if errors.Is(reconnErr, ErrCertificateRejected) {
-							c.abandonAttempt()
 							return reconnErr
 						}
 						c.log.LogAttrs(context.Background(), slog.LevelDebug, "TLS handshake failed",
@@ -682,7 +921,6 @@ func (c *Client) connect() error {
 		if credsspErr != nil && !canRetryCredSSP(credsspErr) {
 			// Do not repeat a logon attempt, bypass NLA after submitting
 			// credentials, or retry a certificate the user rejected.
-			c.abandonAttempt()
 			return credsspErr
 		}
 		if credsspErr != nil {
@@ -694,7 +932,6 @@ func (c *Client) connect() error {
 			if reconnErr := c.reconnectWithTLS(x224.ProtocolSSL, helloGo, 0, 0); reconnErr == nil {
 				tlsFallbackOK = true
 			} else if errors.Is(reconnErr, ErrCertificateRejected) {
-				c.abandonAttempt()
 				return reconnErr
 			} else {
 				// Probe pinned versions.
@@ -709,7 +946,6 @@ func (c *Client) connect() error {
 			}
 			if !tlsFallbackOK {
 				// Server requires NLA — report the original CredSSP error.
-				c.abandonAttempt()
 				return credsspErr
 			}
 		}
@@ -718,55 +954,46 @@ func (c *Client) connect() error {
 	// Step 4: MCS Connect Initial and Response
 	c.setState(StateMCSConnect)
 	if err := c.mcsConnect(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
 	// Step 5: MCS Erect Domain, Attach User, Join Channels
 	if err := c.mcsErectDomain(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 	if err := c.mcsAttachUser(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 	if err := c.mcsJoinChannels(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
 	// Step 6: Security Exchange
 	c.setState(StateSecurityExchange)
 	if err := c.securityExchange(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
 	// Step 6b: Client Info PDU (required for Standard RDP Security)
 	if err := c.sendClientInfo(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
 	// Step 7: Licensing
 	c.setState(StateLicensing)
 	if err := c.handleLicensing(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
 	// Step 8: Capabilities Exchange
 	c.setState(StateCapabilities)
 	if err := c.handleCapabilitiesExchange(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
 	// Step 9: Connection Finalization
 	c.setState(StateFinalization)
 	if err := c.handleFinalization(); err != nil {
-		c.abandonAttempt()
 		return err
 	}
 
@@ -776,27 +1003,27 @@ func (c *Client) connect() error {
 	c.desktopSaveBuf = new(orders.DesktopSaveCache)
 
 	c.log.LogAttrs(context.Background(), slog.LevelInfo, "connection established", slog.String("state", c.State().String()))
-	c.setState(StateConnected)
 
 	// From here on the receive loop reports through handleDisconnect, which
 	// the reconnection paths hold off while they are still connecting. A
 	// redirection this connection followed is spent; under the lock, because
 	// the receive loop may hand over the next one from its own goroutine.
 	c.closeMu.Lock()
-	c.redirection = nil
-	c.reconnecting = false
-	if c.closeRequested {
-		// The owner closed the client while this connection was coming up
-		// again: it ends here instead of resuming.
-		c.closed = true
-		close(c.done)
+	if c.closed {
 		c.closeMu.Unlock()
-		c.setState(StateDisconnected)
-		c.releaseConnection()
 		return ErrClosed
 	}
-	c.closeMu.Unlock()
+	// A redirection during the session starts from the account it logged on as.
+	if c.redirection != nil {
+		c.chainFrom()
+	} else {
+		c.chained, c.chainHasPassword, c.chainPassword = false, false, ""
+	}
+	c.redirection = nil
+	c.connecting, c.reconnecting = false, false
 	c.receiveLoopDone = make(chan struct{})
+	c.setState(StateConnected)
+	c.closeMu.Unlock()
 	go c.receiveLoop()
 
 	return nil
@@ -850,13 +1077,10 @@ func (c *Client) negotiateX224WithFallback() error {
 		}
 		if i > 0 {
 			// Reconnect TCP for the retry — server closed the previous socket.
-			c.conn.Close()
-			conn, err := c.dialConn(c.targetAddr())
-			if err != nil {
+			c.closeTransport(false)
+			if err := c.dialConn(c.targetAddr()); err != nil {
 				return fmt.Errorf("%w: reconnect for %s: %v", ErrConnectionFailed, a.label, err)
 			}
-			c.conn = conn
-			c.tpktConn = tpkt.NewConn(conn, c.logTpkt)
 		}
 
 		err := c.negotiateX224(a.protos)
@@ -974,7 +1198,7 @@ func (c *Client) negotiateX224(requestedProtos uint32) error {
 
 	crBytes := cr.Encode()
 	if err := c.tpktConn.Write(crBytes); err != nil {
-		if peerClosed(err) {
+		if c.redirection == nil && peerClosed(err) {
 			return fmt.Errorf("%w: failed to send X.224 CR: %w", ErrNegotiationFailed, err)
 		}
 		return fmt.Errorf("failed to send X.224 CR: %w", err)
@@ -982,12 +1206,15 @@ func (c *Client) negotiateX224(requestedProtos uint32) error {
 
 	resp, err := c.tpktConn.Read()
 	if err != nil {
-		if peerClosed(err) {
+		if c.redirection == nil && peerClosed(err) {
 			// Some old servers reset the connection when the request offers a
 			// protocol they cannot speak (NLA on a TLS-only server, for one)
 			// instead of answering with a negotiation failure. Reporting it as
 			// a negotiation failure lets the caller retry with the next
 			// protocol set, which is how it learns what the server accepts.
+			// A redirected session does not retry: the server that redirected
+			// it already negotiated TLS, so a target that closes the request
+			// is refusing the session, and its cause is the failure to report.
 			return fmt.Errorf("%w: failed to read X.224 CC: %w", ErrNegotiationFailed, err)
 		}
 		return fmt.Errorf("failed to read X.224 CC: %w", err)
@@ -1100,7 +1327,7 @@ func (c *Client) upgradeTLS() error {
 		return fmt.Errorf("%w: %v", ErrTLSFailed, err)
 	}
 	if len(state.PeerCertificates) == 0 {
-		conn.Close()
+		c.closeTransport(false)
 		return fmt.Errorf("%w: server presented no certificate", ErrTLSFailed)
 	}
 
@@ -1200,15 +1427,10 @@ func canRetryCredSSP(err error) bool {
 // TCP → X.224 → TLS connection with the given protocol request, ClientHello
 // and TLS version constraints. Pass minVer=0,maxVer=0 to use defaults.
 func (c *Client) reconnectWithTLS(x224Protos uint32, hello tlsHello, minVer, maxVer uint16) error {
-	c.conn.Close()
-	conn, err := c.dialConn(c.targetAddr())
-	if err != nil {
+	c.closeTransport(false)
+	if err := c.dialConn(c.targetAddr()); err != nil {
 		return fmt.Errorf("%w: reconnect: %v", ErrConnectionFailed, err)
 	}
-	c.conn = conn
-	c.tlsConn = nil
-	c.tlsCert = nil
-	c.tpktConn = tpkt.NewConn(conn, c.logTpkt)
 
 	c.setState(StateX224Negotiation)
 	if err := c.negotiateX224(x224Protos); err != nil {
@@ -1235,19 +1457,50 @@ func (c *Client) credsspAuth() error {
 	if c.rawNTLM {
 		authenticate = nla.AuthenticateRawNTLM
 	}
-	domain, username, password := c.credentials()
+	domain, username, password, err := c.credentials()
+	if err != nil {
+		return err
+	}
 	if err := authenticate(c.tlsConn, c.tlsCert, c.logNla, c.targetHost(), domain, username, password, ver); err != nil {
 		// Motty divergence: %w, so that nla.ErrCredentialsFatal survives and the
 		// caller stops at the first refusal. Upstream wrapped with %v, which hid it
 		// and made one wrong password into 14 logon attempts (an account lockout
 		// threshold of 10 is common).
 		if errors.Is(err, nla.ErrCredentialsFatal) {
+			if c.askedPassword {
+				// Named as it was asked, which the answer is kept under.
+				return &RedirectedAccountError{Domain: c.askedDomain, Username: c.askedUser, Err: err}
+			}
+			if c.sentPassword {
+				return fmt.Errorf("%w: %w: %s\\%s: %w", ErrAuthFailed, ErrRedirectPasswordRefused, domain, username, err)
+			}
 			return fmt.Errorf("%w: %w", ErrAuthFailed, err)
 		}
 		return fmt.Errorf("%w: CredSSP: %w", ErrNegotiationFailed, err)
 	}
 	c.logNla.LogAttrs(context.Background(), slog.LevelInfo, "CredSSP authentication successful")
 	return nil
+}
+
+func staticChannels(opts *Options) []mcs.ChannelDef {
+	var channelDefs []mcs.ChannelDef
+	if opts.Clipboard {
+		channelDefs = append(channelDefs, mcs.ChannelDef{Name: "cliprdr", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionEncryptRDP | mcs.ChannelOptionCompressRDP | mcs.ChannelOptionShowProtocol})
+	}
+	if opts.Sound != nil || opts.AudioInput != nil || len(opts.Drives) > 0 {
+		// Windows needs rdpdr for audio too. Its device redirector expects
+		// the DR_CORE header first, without CHANNEL_FLAG_SHOW_PROTOCOL.
+		channelDefs = append(channelDefs, mcs.ChannelDef{Name: "rdpdr", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionEncryptRDP | mcs.ChannelOptionCompressRDP})
+	}
+	// Windows 11 does not initiate device redirection without rdpsnd.
+	// Joining the channel does not opt in to playback: the Client Info PDU
+	// and audio handlers still follow the user's sound setting.
+	if opts.Sound != nil || len(opts.Drives) > 0 {
+		channelDefs = append(channelDefs, mcs.ChannelDef{Name: "rdpsnd", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionEncryptRDP | mcs.ChannelOptionCompressRDP | mcs.ChannelOptionShowProtocol})
+	}
+	// drdynvc must be the last static channel (matches MS reference client ordering).
+	channelDefs = append(channelDefs, mcs.ChannelDef{Name: "drdynvc", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionCompress})
+	return channelDefs
 }
 
 // mcsConnect performs the MCS Connect Initial/Response exchange
@@ -1300,24 +1553,7 @@ func (c *Client) mcsConnect() error {
 		clusterData.Flags |= mcs.RedirectedSessionIDFieldValid
 		clusterData.RedirectedSessionID = c.redirection.SessionID
 	}
-	var channelDefs []mcs.ChannelDef
-	if c.opts.Clipboard {
-		channelDefs = append(channelDefs, mcs.ChannelDef{Name: "cliprdr", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionEncryptRDP | mcs.ChannelOptionCompressRDP | mcs.ChannelOptionShowProtocol})
-	}
-	if c.opts.Sound != nil || c.opts.AudioInput != nil || len(c.opts.Drives) > 0 {
-		// Windows creates the session's audio endpoints through the device
-		// redirection subsystem, and it sends no sound or audio input formats
-		// unless the rdpdr channel exists. No device is announced and the
-		// handshake is not answered: verified against Windows 11, which sends
-		// PCM over AUDIO_PLAYBACK_DVC with only the channel joined, and sends
-		// nothing when it is absent.
-		channelDefs = append(channelDefs, mcs.ChannelDef{Name: "rdpdr", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionEncryptRDP | mcs.ChannelOptionCompressRDP | mcs.ChannelOptionShowProtocol})
-	}
-	if c.opts.Sound != nil {
-		channelDefs = append(channelDefs, mcs.ChannelDef{Name: "rdpsnd", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionEncryptRDP | mcs.ChannelOptionCompressRDP | mcs.ChannelOptionShowProtocol})
-	}
-	// drdynvc must be the last static channel (matches MS reference client ordering).
-	channelDefs = append(channelDefs, mcs.ChannelDef{Name: "drdynvc", Options: mcs.ChannelOptionInitialized | mcs.ChannelOptionCompress})
+	channelDefs := staticChannels(c.opts)
 	// Audio output travels over the rdpsnd static channel above or the
 	// AUDIO_PLAYBACK_DVC dynamic channel (Windows 11 uses it); audio input
 	// travels over the AUDIO_INPUT dynamic channel when AudioInput is set.
@@ -1510,6 +1746,14 @@ func (c *Client) mcsConnect() error {
 		c.clipHandler = cliprdr.NewHandler(func(data []byte) error {
 			return c.sendChannelData("cliprdr", data)
 		}, c.log.With("component", "CLIPRDR"))
+		c.clipHandler.OnOfferChanged(func() {
+			c.cbMu.RLock()
+			fn := c.onClipboardOfferChanged
+			c.cbMu.RUnlock()
+			if fn != nil {
+				fn()
+			}
+		})
 		c.clipHandler.OnRemoteCopy(func(hasText, hasImage, hasFiles bool) {
 			if fn := c.loadOnClipboardUpdate(); fn != nil {
 				fn(hasText, hasImage, hasFiles)
@@ -1598,6 +1842,9 @@ func (c *Client) mcsConnect() error {
 			c.soundHandler.SetSendFn(func(pdu []byte) error { return c.sendChannelData("rdpsnd", pdu) })
 			c.soundHandler.ProcessPDU(data)
 		})
+	} else if len(c.opts.Drives) > 0 {
+		// The channel is present only for device redirection.
+		c.registerChannelHandler("rdpsnd", func(uint16, []byte) {})
 	}
 
 	c.logMcs.LogAttrs(context.Background(), slog.LevelInfo, "MCS Connect Response", slog.Int("ioChannel", int(c.ioChannelID)), slog.Int("virtualChannels", len(c.channelIDs)))
@@ -1682,36 +1929,40 @@ func (c *Client) initDVC(maxPDUPayload int, sendFn func([]byte) error) {
 		}
 		// RDPGFX graphics pipeline (MS-RDPEGFX)
 		if name == egfx.ChannelName {
+			if !c.opts.GFX {
+				ch.Reject()
+				return
+			}
 			handled = true
-			c.egfxHandler = egfx.NewHandler(func(data []byte) error {
-				return c.dvc.SendData(ch.ID, data)
-			}, c.opts.Logger.With("component", "EGFX"))
-			c.egfxHandler.SetClearCodecDecoder(clearcodec.New(c.opts.Logger.With("component", "CLEARCODEC")))
+			// Motty: the graphics channel can open after Connect has returned.
+			// Publish a fully configured handler, or stop it if Close won.
+			h := egfx.NewHandler(ch.SendData, c.opts.Logger.With("component", "EGFX"))
+			h.SetClearCodecDecoder(clearcodec.New(c.opts.Logger.With("component", "CLEARCODEC")))
 			if !c.opts.NoAVC && (c.opts.H264TextureDecoderFactory != nil || c.opts.H264DecoderFactory != nil) {
 				if c.opts.H264DecoderFactory != nil {
-					c.egfxHandler.SetH264DecoderFactory(c.opts.H264DecoderFactory)
+					h.SetH264DecoderFactory(c.opts.H264DecoderFactory)
 				}
 				if c.opts.H264TextureDecoderFactory != nil {
-					c.egfxHandler.SetH264TextureDecoderFactory(c.opts.H264TextureDecoderFactory)
+					h.SetH264TextureDecoderFactory(c.opts.H264TextureDecoderFactory)
 				}
-				c.egfxHandler.SetAVCEnabled(true)
-				c.egfxHandler.OnH264Texture(func(update egfx.H264TextureUpdate) {
+				h.SetAVCEnabled(true)
+				h.OnH264Texture(func(update egfx.H264TextureUpdate) {
 					if fn := c.loadOnH264Texture(); fn != nil {
 						fn(update)
 					}
 				})
-				c.egfxHandler.OnH264Drop(func(surfaceID uint16) {
+				h.OnH264Drop(func(surfaceID uint16) {
 					if fn := c.loadOnH264Drop(); fn != nil {
 						fn(surfaceID)
 					}
 				})
 			} else if c.loadOnH264Frame() != nil && !c.opts.NoAVC {
-				c.egfxHandler.SetAVCEnabled(true)
-				c.egfxHandler.OnH264Frame(func(f *egfx.H264Frame) {
+				h.SetAVCEnabled(true)
+				h.OnH264Frame(func(f *egfx.H264Frame) {
 					c.loadOnH264Frame()(f)
 				})
 			}
-			c.egfxHandler.OnStridedBitmap(func(surfID uint16, x, y, w, h int, data []byte, stride int) {
+			h.OnStridedBitmap(func(surfID uint16, x, y, w, h int, data []byte, stride int) {
 				if c.framebuf != nil {
 					c.framebuf.WriteRectStridedTopDown(x, y, w, h, data, stride)
 				}
@@ -1720,7 +1971,7 @@ func (c *Client) initDVC(maxPDUPayload int, sendFn func([]byte) error) {
 				}
 			})
 			if c.loadOnBitmap() != nil && c.loadOnStridedBitmap() == nil {
-				c.egfxHandler.OnBitmap(func(surfID uint16, x, y, w, h int, data []byte) {
+				h.OnBitmap(func(surfID uint16, x, y, w, h int, data []byte) {
 					c.egfxBitmapUpdate = BitmapUpdate{
 						X: x, Y: y, Width: w, Height: h,
 						BitsPerPixel: 32, TopDown: true, Data: data,
@@ -1730,13 +1981,13 @@ func (c *Client) initDVC(maxPDUPayload int, sendFn func([]byte) error) {
 					}
 				})
 			}
-			c.egfxHandler.OnBeginPaint(func() {
+			h.OnBeginPaint(func() {
 				c.beginPaint()
 			})
-			c.egfxHandler.OnEndPaint(func() {
+			h.OnEndPaint(func() {
 				c.endPaint()
 			})
-			c.egfxHandler.OnResetGraphics(func(w, h int) {
+			h.OnResetGraphics(func(w, h int) {
 				// The server picks this size, so hold it to what a display can
 				// show rather than letting one PDU allocate the frame buffer.
 				if w <= 0 || h <= 0 {
@@ -1763,20 +2014,33 @@ func (c *Client) initDVC(maxPDUPayload int, sendFn func([]byte) error) {
 					fn(w, h)
 				}
 			})
-			ch.SetHandler(func(data []byte) {
-				if c.egfxHandler == nil {
-					return
+			c.closeMu.Lock()
+			if c.closed || c.egfxHandler != nil {
+				c.closeMu.Unlock()
+				h.Close()
+				ch.Reject()
+				return
+			}
+			c.egfxHandler = h
+			c.closeMu.Unlock()
+			ch.OnClose(func() {
+				c.closeMu.Lock()
+				if c.closed {
+					c.closeMu.Unlock()
+					return // releaseConnection owns the handler
 				}
+				c.egfxHandler = nil
+				c.closeMu.Unlock()
+				h.Close()
+			})
+			ch.SetHandler(func(data []byte) {
 				c.log.LogAttrs(context.Background(), slog.LevelDebug, "RDPGFX DVC data received", slog.Int("len", len(data)))
-				c.egfxHandler.ProcessPDU(data)
+				h.ProcessPDU(data)
 			})
 			// Send CAPS_ADVERTISE AFTER create response via OnOpen callback
 			ch.OnOpen(func() {
-				if c.egfxHandler == nil {
-					return
-				}
 				c.log.LogAttrs(context.Background(), slog.LevelDebug, "RDPGFX channel sending CAPS_ADVERTISE")
-				if err := c.egfxHandler.SendCapsAdvertise(); err != nil {
+				if err := h.SendCapsAdvertise(); err != nil {
 					c.log.LogAttrs(context.Background(), slog.LevelError, "failed to send EGFX caps advertise", slog.Any("err", err))
 				} else {
 					c.log.LogAttrs(context.Background(), slog.LevelDebug, "RDPGFX CAPS_ADVERTISE sent successfully")
@@ -2041,7 +2305,10 @@ func (c *Client) sendClientInfo() error {
 		perfFlags |= sec.PerfDisablePlaybackSounds
 	}
 
-	domain, username, password := c.credentials()
+	domain, username, password, err := c.credentials()
+	if err != nil {
+		return err
+	}
 	// The computer's time zone, which a server that redirects it
 	// shows the session's clock by (upstream said UTC).
 	zone := time.Local
@@ -2056,12 +2323,14 @@ func (c *Client) sendClientInfo() error {
 		Username:            username,
 		Password:            password,
 		PerfFlags:           perfFlags,
+		AlternateShell:      c.opts.AlternateShell,
 		AudioInput:          c.opts.AudioInput != nil,
 		RemoteAudio:         false,
 		NoAudioPlayback:     c.opts.Sound == nil,
 		AutoReconnectCookie: c.arcCookie,
 		TimeZone:            timeZone[:],
 	}
+	info.CredSSPAuthenticated = c.selectedProtocol == x224.ProtocolHybrid
 	infoData := sec.EncodeClientInfo(info)
 
 	var payload []byte
@@ -2478,6 +2747,9 @@ func (c *Client) handleCapabilitiesExchange() error {
 
 	// Parse server capabilities and build a bitfield for conditional cap echo.
 	c.serverCaps = 0
+	c.serverInputFlags.Store(0)
+	c.refreshRectUnsupported.Store(false)
+	c.suppressOutputUnsupported.Store(false)
 	if serverCaps, err := caps.DecodeCapabilitySets(c.logPdu, da.CapabilitySets, da.NumberCapabilities); err == nil {
 		for _, sc := range serverCaps {
 			if sc.Type < 32 {
@@ -2485,6 +2757,17 @@ func (c *Client) handleCapabilitiesExchange() error {
 			}
 			c.logPdu.LogAttrs(context.Background(), slog.LevelDebug, "server capability", util.Hex4("type", sc.Type), slog.Int("payloadLen", len(sc.Payload)))
 			switch sc.Type {
+			case caps.TypeGeneral:
+				if len(sc.Payload) >= 20 {
+					c.refreshRectUnsupported.Store(sc.Payload[18] == 0)
+					c.suppressOutputUnsupported.Store(sc.Payload[19] == 0)
+					c.logPdu.LogAttrs(context.Background(), slog.LevelDebug, "server refresh/suppress support",
+						slog.Bool("refreshRect", sc.Payload[18] != 0), slog.Bool("suppressOutput", sc.Payload[19] != 0))
+				}
+			case caps.TypeInput:
+				if len(sc.Payload) >= 2 {
+					c.serverInputFlags.Store(uint32(binary.LittleEndian.Uint16(sc.Payload)))
+				}
 			case caps.TypeBitmap:
 				// MS-RDPBCGR 2.2.7.1.2: preferredBitsPerPixel at offset 0
 				if len(sc.Payload) >= 2 {
@@ -2967,7 +3250,7 @@ func (c *Client) dispatchPacket(pktType tpkt.PacketType, actionByte byte, data [
 		switch mcs.PDUType(mcsPayload) {
 		case mcs.DomainMCSPDUDisconnectProviderUltimatum:
 			reason, _ := mcs.DecodeDisconnectProviderUltimatum(c.logMcs, mcsPayload)
-			c.handleDisconnect(fmt.Errorf("%w: MCS Disconnect Provider Ultimatum (reason=%d)", ErrDisconnected, reason))
+			c.handleDisconnect(fmt.Errorf("%w: MCS Disconnect Provider Ultimatum (reason=%d)", ErrSessionEnded, reason))
 			return true
 		case mcs.DomainMCSPDUSendDataIndication:
 			channelID, userData, err := mcs.DecodeSendDataIndication(c.logMcs, mcsPayload)
@@ -3011,27 +3294,34 @@ func (c *Client) dispatchPacket(pktType tpkt.PacketType, actionByte byte, data [
 func (c *Client) resetForReconnect() {
 	// Mark disconnected first so new Send* calls return ErrNotConnected.
 	c.setState(StateDisconnected)
+	c.serverErrorInfo.Store(0)
 
-	if c.tlsConn != nil {
-		c.tlsConn.Close()
+	c.closeTransport(true)
+	// Motty: an old graphics sender still calls this client's transport.
+	// Drain it after interrupting I/O and before replacing the channel map.
+	if c.dvc != nil {
+		c.dvc.Retire()
 	}
-	if c.conn != nil {
-		c.conn.Close()
-	}
+	c.closeMu.Lock()
+	c.conn = nil
+	c.closeMu.Unlock()
 
 	// Take writeMu to wait for any in-flight sendDataPDU/sendChannelData
 	// to finish, then zero the fields they read.
 	c.writeMu.Lock()
 	c.tlsConn = nil
-	c.conn = nil
 	c.tpktConn = nil
 	c.crypto = nil
 	c.userChannelID = 0
 	c.ioChannelID = 0
+	c.messageChannelID = 0
 	c.channelMap = nil
 	c.channelOpts = nil
 	c.writeMu.Unlock()
 
+	// The new peer may never report its own RTT. An old report would
+	// otherwise mask a fresh transport measurement for the whole session.
+	c.autodetect.reset()
 	c.selectedProtocol = 0
 	c.standardSecurity.Store(false)
 	c.tlsMinVersion = 0
@@ -3077,6 +3367,10 @@ func (c *Client) resetForReconnect() {
 	c.crypto = nil
 	c.shareID.Store(0)
 	c.serverCaps = 0
+	c.serverInputFlags.Store(0)
+	c.refreshRectUnsupported.Store(false)
+	c.suppressOutputUnsupported.Store(false)
+	c.reactivating.Store(false)
 
 	c.fragBuf = c.fragBuf[:0]
 	c.fragCode = 0
@@ -3094,34 +3388,36 @@ func (c *Client) resetForReconnect() {
 	c.receiveLoopDone = nil
 
 	c.closeMu.Lock()
-	c.closed = false
-	c.done = make(chan struct{})
+	// A redirection during Connect is still the same attempt. Only replace
+	// the signal of a session that ended, never undo an owner's Close.
+	if !c.closed {
+		select {
+		case <-c.done:
+			c.done = make(chan struct{})
+		default:
+		}
+	}
 	c.closeMu.Unlock()
 }
 
 // reconnectLoop attempts to re-establish the connection with retries.
 func (c *Client) reconnectLoop() {
-	defer func() {
-		c.closeMu.Lock()
-		c.reconnecting = false
-		c.closeMu.Unlock()
-	}()
+	c.stopReceiveLoop()
 
 	max := c.opts.MaxReconnectAttempts
 
 	const reconnectDelay = 3 * time.Second
 
 	for attempt := 1; max == 0 || attempt <= max; attempt++ {
-		c.log.LogAttrs(context.Background(), slog.LevelWarn, "reconnecting", slog.Int("attempt", attempt), slog.Duration("delay", reconnectDelay))
-		time.Sleep(reconnectDelay)
-		if c.ownerClosed() {
-			break
-		}
 		c.resetForReconnect()
-		if err := c.Connect(); err != nil {
-			if errors.Is(err, ErrClosed) {
-				return
-			}
+		c.log.LogAttrs(context.Background(), slog.LevelWarn, "reconnecting", slog.Int("attempt", attempt), slog.Duration("delay", reconnectDelay))
+		select {
+		case <-c.Done():
+			c.endAttempt()
+			return
+		case <-time.After(reconnectDelay):
+		}
+		if err := c.connectFresh(); err != nil {
 			c.log.LogAttrs(context.Background(), slog.LevelError, "reconnect attempt failed", slog.Int("attempt", attempt), slog.Any("err", err))
 			continue
 		}
@@ -3132,11 +3428,7 @@ func (c *Client) reconnectLoop() {
 		return
 	}
 
-	c.closeMu.Lock()
-	c.closed = true
-	requested := c.closeRequested
-	c.closeMu.Unlock()
-	c.releaseConnection()
+	requested := c.endAttempt()
 	if fn := c.loadOnDisconnect(); fn != nil && !requested {
 		fn(fmt.Errorf("%w: %d attempts exhausted", ErrReconnectFailed, max))
 	}
@@ -3147,39 +3439,23 @@ func (c *Client) reconnectLoop() {
 // already be stored in c.opts.Width/Height before calling this method.
 func (c *Client) resizeViaReconnect() {
 	c.closeMu.Lock()
-	if c.closed || c.reconnecting {
+	if c.closed || c.connecting || c.reconnecting {
 		c.closeMu.Unlock()
 		return
 	}
 	c.reconnecting = true
 	close(c.done)
-	// Close connection to unblock any goroutines stuck in reads/writes.
-	if c.tlsConn != nil {
-		c.tlsConn.Close()
-	} else if c.conn != nil {
-		c.conn.Close()
-	}
-	recvDone := c.receiveLoopDone
 	c.closeMu.Unlock()
-
-	// Wait for receiveLoop to finish dispatching before resetting state.
-	if recvDone != nil {
-		<-recvDone
-	}
+	c.stopReceiveLoop()
 
 	if fn := c.loadOnReconnecting(); fn != nil {
 		fn()
 	}
 
 	c.resetForReconnect()
-	if err := c.Connect(); err != nil {
+	if err := c.connectFresh(); err != nil {
 		c.log.LogAttrs(context.Background(), slog.LevelError, "resize reconnect failed", slog.Any("err", err))
-		c.closeMu.Lock()
-		c.reconnecting = false
-		c.closed = true
-		requested := c.closeRequested
-		c.closeMu.Unlock()
-		c.releaseConnection()
+		requested := c.endAttempt()
 		if fn := c.loadOnDisconnect(); fn != nil && !requested {
 			fn(err)
 		}
@@ -3187,9 +3463,6 @@ func (c *Client) resizeViaReconnect() {
 	}
 	c.log.LogAttrs(context.Background(), slog.LevelInfo, "resize reconnect successful",
 		slog.Int("width", int(c.opts.Width)), slog.Int("height", int(c.opts.Height)))
-	c.closeMu.Lock()
-	c.reconnecting = false
-	c.closeMu.Unlock()
 	if fn := c.loadOnReconnected(); fn != nil {
 		fn()
 	}
@@ -3201,7 +3474,7 @@ func (c *Client) resizeViaReconnect() {
 // it starts a reconnect loop; otherwise it calls the onDisconnect callback.
 func (c *Client) handleDisconnect(err error) {
 	c.closeMu.Lock()
-	if c.closed || c.reconnecting {
+	if c.closed || c.connecting || c.reconnecting {
 		c.closeMu.Unlock()
 		return
 	}
@@ -3221,6 +3494,13 @@ func (c *Client) handleDisconnect(err error) {
 		return
 	}
 
+	// A Set Error Info PDU names the reason the server is ending the session.
+	// The close that follows reads as a transport error on its own; report the
+	// server's reason instead so a caller knows not to reconnect.
+	if code := c.serverErrorInfo.Load(); code != 0 {
+		err = &ServerErrorInfo{Code: code}
+	}
+
 	// Server-initiated disconnect (logoff, admin kick) — don't reconnect.
 	if c.opts.AutoReconnect && !errors.Is(err, ErrDisconnected) {
 		c.reconnecting = true
@@ -3230,7 +3510,7 @@ func (c *Client) handleDisconnect(err error) {
 		}
 		go c.reconnectLoop()
 	} else {
-		c.closed = true
+		c.endLocked()
 		c.closeMu.Unlock()
 		c.releaseConnection()
 		if fn := c.loadOnDisconnect(); fn != nil {
@@ -3363,6 +3643,7 @@ func (c *Client) handleSlowPathPDU(data []byte) {
 		if len(payload) >= 4 {
 			code := binary.LittleEndian.Uint32(payload[0:4])
 			if code != 0 {
+				c.serverErrorInfo.Store(code)
 				c.logPdu.LogAttrs(context.Background(), slog.LevelWarn, "server Set Error Info", util.Hex8("code", code), slog.String("name", pdu.ErrorInfoName(code)))
 			}
 		}
@@ -3473,11 +3754,7 @@ func (e *RedirectError) Unwrap() error {
 // connection is up, closing is held off and the loops of the old connection
 // ending are not reports of the new one failing (see handleDisconnect).
 func (c *Client) followRedirection(ri *pdu.RedirectInfo) {
-	c.closeTransport()
-	recvDone := c.receiveLoopDone
-	if recvDone != nil {
-		<-recvDone
-	}
+	c.stopReceiveLoop()
 
 	if fn := c.loadOnReconnecting(); fn != nil {
 		fn()
@@ -3488,18 +3765,8 @@ func (c *Client) followRedirection(ri *pdu.RedirectInfo) {
 	// names a session the next server does not have.
 	c.arcCookie = nil
 	c.redirection = ri
-	err := c.connectFollowing()
-
-	c.closeMu.Lock()
-	c.reconnecting = false
-	if err != nil {
-		c.closed = true
-	}
-	requested := c.closeRequested
-	c.closeMu.Unlock()
-	if err != nil {
-		c.releaseConnection()
-		if requested {
+	if err := c.connectFollowing(); err != nil {
+		if c.endAttempt() {
 			return
 		}
 		c.log.LogAttrs(context.Background(), slog.LevelError, "redirected connection failed", slog.Any("err", err))
@@ -3520,15 +3787,24 @@ func (c *Client) followRedirection(ri *pdu.RedirectInfo) {
 	}
 }
 
-// closeTransport shuts the connection, so that reads and writes in flight
-// fail instead of waiting.
-func (c *Client) closeTransport() {
+// Motty: stop the old receiver before resetting any of its handlers.
+func (c *Client) stopReceiveLoop() {
+	c.closeTransport(true)
+	if c.receiveLoopDone != nil {
+		<-c.receiveLoopDone
+	}
+}
+
+// Only the attempt itself or a settled session may inspect the TLS wrapper.
+// Interrupting a handshake goes straight to the underlying socket.
+func (c *Client) closeTransport(graceful bool) {
 	c.closeMu.Lock()
-	defer c.closeMu.Unlock()
-	if c.tlsConn != nil {
+	conn := c.conn
+	c.closeMu.Unlock()
+	if graceful && c.tlsConn != nil {
 		c.tlsConn.Close()
-	} else if c.conn != nil {
-		c.conn.Close()
+	} else if conn != nil {
+		conn.Close()
 	}
 }
 
@@ -3539,6 +3815,13 @@ func (c *Client) closeTransport() {
 // (MS-RDPBCGR 1.3.1.3 Deactivation-Reactivation Sequence).
 func (c *Client) handleReactivation() {
 	c.log.LogAttrs(context.Background(), slog.LevelInfo, "reactivation: waiting for new Demand Active")
+	c.reactivating.Store(true)
+	defer func() {
+		c.reactivating.Store(false)
+		if err := c.applyOutputSuppression(); err != nil {
+			c.log.LogAttrs(context.Background(), slog.LevelWarn, "reactivation: applying deferred output suppression failed", slog.Any("err", err))
+		}
+	}()
 
 	// Reset order state and resize framebuffer BEFORE capabilities exchange.
 	// During finalization, readDecryptedPDU dispatches fast-path order updates
@@ -6093,6 +6376,17 @@ func (c *Client) OnClipboardUpdate(fn func(hasText, hasImage, hasFiles bool)) {
 	c.cbMu.Unlock()
 }
 
+// RemoteClipboardFormats reports the formats in the server's last clipboard
+// format list: text, a picture, and files. It reports none before the server
+// announces a clipboard.
+func (c *Client) RemoteClipboardFormats() (hasText, hasImage, hasFiles bool) {
+	handler := c.clipHandler
+	if handler == nil {
+		return false, false, false
+	}
+	return handler.RemoteClipboardFormats()
+}
+
 // OnClipboardText sets the callback invoked when clipboard text data arrives
 // from the server (in response to RequestClipboard).
 func (c *Client) OnClipboardText(fn func(text string)) {
@@ -6208,6 +6502,35 @@ func (c *Client) SetClipboardFiles(paths []string) (ClipboardFileOffer, error) {
 		return ClipboardFileOffer{}, ErrNotConnected
 	}
 	return handler.SetLocalFiles(paths)
+}
+
+// SetClipboardFilesWithImage makes the files and folders at paths what this
+// side's clipboard holds and, when pngData is non-empty, also announces CF_DIB
+// in the same format list so remote applications can paste either the files or
+// the picture.
+func (c *Client) SetClipboardFilesWithImage(paths []string, pngData []byte) (ClipboardFileOffer, error) {
+	handler := c.clipHandler
+	if handler == nil {
+		return ClipboardFileOffer{}, ErrNotConnected
+	}
+	return handler.SetLocalFilesWithImage(paths, pngData)
+}
+
+// ClipboardFileSource is one file or folder to offer when its contents are
+// not a path on this computer (see SetClipboardFileSources).
+type ClipboardFileSource = cliprdr.LocalFile
+
+// SetClipboardFileSources makes files whose contents Open supplies what this
+// side's clipboard holds, and tells the server, which pastes them when its
+// user does and reads each one through its Open then. Open is not called
+// before the server asks for the file. It fails when the server did not
+// negotiate file transfer.
+func (c *Client) SetClipboardFileSources(files []ClipboardFileSource) (ClipboardFileOffer, error) {
+	handler := c.clipHandler
+	if handler == nil {
+		return ClipboardFileOffer{}, ErrNotConnected
+	}
+	return handler.SetLocalFileSources(files)
 }
 
 // ClipboardFilesInForce reports whether the server negotiated file transfer.
@@ -6370,6 +6693,11 @@ func (c *Client) SendMouseX(x, y int, flags uint16) error {
 func (c *Client) SendMouseWheel(x, y int, delta int, horizontal bool) error {
 	if c.State() != StateConnected {
 		return ErrNotConnected
+	}
+	// MS-RDPBCGR 2.2.8.1.1.3.1.1.3 forbids horizontal wheel events
+	// unless the server advertises TS_INPUT_FLAG_MOUSE_HWHEEL.
+	if horizontal && c.serverInputFlags.Load()&uint32(caps.InputFlagMouseHWheel) == 0 {
+		return nil
 	}
 	var flags uint16
 	if horizontal {
@@ -6535,6 +6863,14 @@ func (c *Client) RefreshRect(x, y, width, height int) error {
 	if c.State() != StateConnected {
 		return ErrNotConnected
 	}
+	// A Demand Active can say the server does not accept Refresh Rect PDUs.
+	// Nor may one be sent while the server is reactivating the session: after
+	// Deactivate All, Windows servers reset their graphics pipeline and fail
+	// it with 0x112F if a legacy Refresh Rect arrives before the new activation
+	// has finished; they repaint the desktop on their own.
+	if c.refreshRectUnsupported.Load() || c.reactivating.Load() {
+		return nil
+	}
 	// RefreshRect coordinates are inclusive: a w×h rect at (x,y) spans
 	// (x,y)..(x+w-1,y+h-1). A zero/negative size underflows x+width-1 to 0xFFFF,
 	// turning an "empty" request (e.g. the keepalive's RefreshRect(0,0,0,0)) into a
@@ -6550,50 +6886,61 @@ func (c *Client) RefreshRect(x, y, width, height int) error {
 		pdu.EncodeRefreshRect(uint16(x), uint16(y), uint16(x+width-1), uint16(y+height-1)))
 }
 
-// Close closes the RDP connection. A client the server already ended (see
-// handleDisconnect) reports nothing more; releasing what it held is repeated,
-// which is harmless, so no ending path can leave the connection pinned.
-func (c *Client) Close() error { return c.shut(true) }
-
-// abandonAttempt tears down a connection that failed to come up. While the
-// client is reconnecting it leaves the client to the reconnecting path, which
-// resets it for the next attempt or ends it.
-func (c *Client) abandonAttempt() { _ = c.shut(false) }
-
-// shut ends the client for good. The owner's Close during a reconnection is
-// recorded for the reconnecting path to honor (see closeRequested).
-func (c *Client) shut(owner bool) error {
+// Close closes the RDP connection. During a handshake it interrupts the
+// transport; the goroutine building the session releases its handlers.
+func (c *Client) Close() error {
 	c.closeMu.Lock()
-	if c.reconnecting {
-		if owner {
-			c.closeRequested = true
-		}
+	if c.closed {
 		c.closeMu.Unlock()
+		// A first Close may still be sending a clipboard unlock or TLS alert.
+		c.closeTransport(false)
 		return nil
 	}
-	ended := c.closed
-	if !ended {
-		c.closed = true
-		close(c.done)
-	}
+	c.endLocked()
+	busy, cancel := c.connecting || c.reconnecting, c.cancelDial
 	c.closeMu.Unlock()
-	if ended {
-		c.releaseConnection()
-		return nil
+	if cancel != nil {
+		cancel()
 	}
-	c.setState(StateDisconnected)
-	c.releaseConnection()
+	if busy {
+		c.closeTransport(false)
+	} else {
+		c.releaseConnection()
+	}
 	c.log.LogAttrs(context.Background(), slog.LevelInfo, "connection closed")
 	return nil
 }
 
-// ownerClosed reports whether the owner closed the client while it was
-// reconnecting: the reconnecting path then stops, and an ending the owner
-// caused is not reported back to it.
-func (c *Client) ownerClosed() bool {
+// endLocked marks the client terminal. The old receiver may already have
+// signalled Done before handing the session over to a reconnecting path.
+func (c *Client) endLocked() {
+	c.closed = true
+	c.setState(StateDisconnected)
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+}
+
+// endAttempt handles a failed connection, after all retries and redirects.
+// Return whether Close won, so no failure is reported back to that owner.
+func (c *Client) endAttempt() bool {
 	c.closeMu.Lock()
-	defer c.closeMu.Unlock()
-	return c.closeRequested
+	requested := c.closed
+	// An initial dial failure leaves a fresh client available for retry.
+	retry := !requested && c.connecting && c.conn == nil
+	c.connecting, c.reconnecting = false, false
+	if retry {
+		c.setState(StateDisconnected)
+	} else {
+		c.endLocked()
+	}
+	c.closeMu.Unlock()
+	if !retry {
+		c.releaseConnection()
+	}
+	return requested
 }
 
 // releaseConnection lets go of what the connection holds once the client has
@@ -6601,21 +6948,19 @@ func (c *Client) ownerClosed() bool {
 // handlers with their goroutines, audio devices and transfers. The graphics
 // handler's acknowledgement goroutine refers to the client, so a handler left
 // open keeps the whole client, framebuffer and decoder caches included, alive.
-// Each step may be repeated.
 func (c *Client) releaseConnection() {
+	// Bound best-effort writes even if the underlying transport ignores
+	// deadlines. Capture this connection, never a later dial.
+	if conn := c.conn; conn != nil && (c.clipHandler != nil || c.tlsConn != nil) {
+		stop := time.AfterFunc(5*time.Second, func() { conn.Close() })
+		defer stop.Stop()
+	}
 	if c.clipHandler != nil {
 		// Before the transport: it unlocks the server's clipboard data on the
 		// way out when the connection can still carry that.
 		c.clipHandler.Close()
 	}
-	c.closeMu.Lock()
-	if c.tlsConn != nil {
-		c.tlsConn.Close()
-	}
-	if c.conn != nil {
-		c.conn.Close()
-	}
-	c.closeMu.Unlock()
+	c.closeTransport(true)
 	if c.egfxHandler != nil {
 		c.egfxHandler.Close()
 	}
@@ -6743,7 +7088,31 @@ func (c *Client) SetOutputSuppressed(suppressed bool) error {
 	if c.State() != StateConnected {
 		return ErrNotConnected
 	}
-	if suppressed {
+	c.outputWanted.Store(suppressed)
+	return c.applyOutputSuppression()
+}
+
+// applyOutputSuppression tells the server whenever the requested suppression
+// differs from what it was last told. A reactivating session waits until the
+// new activation completes, and a server that does not accept Suppress Output
+// PDUs (Demand Active General Capability Set) is never sent one.
+func (c *Client) applyOutputSuppression() error {
+	c.outputSyncMu.Lock()
+	defer c.outputSyncMu.Unlock()
+	if c.State() != StateConnected || c.reactivating.Load() {
+		return nil
+	}
+	wanted := c.outputWanted.Load()
+	if wanted == c.outputSuppressed.Load() {
+		return nil
+	}
+	if c.suppressOutputUnsupported.Load() {
+		if !wanted {
+			c.outputSuppressed.Store(false)
+		}
+		return nil
+	}
+	if wanted {
 		if err := c.sendDataPDU(pdu.PDUType2SuppressOutput, pdu.EncodeSuppressOutput(false, 0, 0, 0, 0)); err != nil {
 			return err
 		}
@@ -6758,8 +7127,25 @@ func (c *Client) SetOutputSuppressed(suppressed bool) error {
 		return err
 	}
 	c.outputSuppressed.Store(false)
-	if err := c.RefreshRect(0, 0, w, h); err != nil {
-		return err
+	return c.RefreshRect(0, 0, w, h)
+}
+
+type ClipboardOfferStatus = cliprdr.OfferStatus
+
+func (c *Client) ClipboardOfferStatus() ClipboardOfferStatus {
+	if c.clipHandler == nil {
+		return ClipboardOfferStatus{}
 	}
-	return nil
+	return c.clipHandler.OfferStatus()
+}
+func (c *Client) OnClipboardOfferChanged(fn func()) {
+	c.cbMu.Lock()
+	c.onClipboardOfferChanged = fn
+	c.cbMu.Unlock()
+}
+
+func (c *Client) InvalidateClipboardReads() {
+	if c.clipHandler != nil {
+		c.clipHandler.InvalidateReads()
+	}
 }

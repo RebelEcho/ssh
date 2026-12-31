@@ -107,7 +107,7 @@ func (state *State) rebuildHostKeyDeployRows() {
 		}
 	}
 	state.sortHostIndexes(v.hosts)
-	v.rows = state.appendHostTreeRows(v.rows[:0], v.hosts, nil, state.namedHostGroups() == 0, false, "", v.groupOpen, true, false)
+	v.rows = state.appendHostTreeRows(v.rows[:0], v.hosts, nil, state.namedHostGroups() == 0, false, "", v.groupOpen, false)
 }
 
 func (v *hostKeyDeployView) groupOpen(group hostGroup) bool {
@@ -274,10 +274,11 @@ func (state *State) declareHostKeyDeployment() {
 			state.hostKeyDeployFns()
 
 			ui.Tree(&v.tree, len(v.rows), v.label, v.content).Grow(1).Basis(0).MinHeight(0).Scrollbars().ScrollbarSize(catalogBarGutter).Label(title)
-			if i, ok := v.tree.Toggled(); ok {
+			fold := treeClickOnce(ui.Canvas())
+			if i, ok := v.tree.Toggled(); ok && fold {
 				state.hostKeyDeployChange(i, false)
 			}
-			if i, ok := v.tree.Chosen(); ok {
+			if i, ok := v.tree.Chosen(); ok && fold {
 				state.hostKeyDeployChange(i, true)
 			}
 		})
@@ -310,7 +311,7 @@ func (state *State) hostKeyDeployRow(i int) {
 			folder = lucideIcons[iconFolderSolidOpen]
 		}
 		label := group.Label
-		if group.Name == "" {
+		if hostGroupIsBucket(group.Name) {
 			label = m.HostGroupDefault
 		}
 		ui.Row().Fill().Gap(6).Items(ui.Center).Children(func() {

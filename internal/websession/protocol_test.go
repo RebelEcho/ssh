@@ -62,6 +62,11 @@ func TestConfigRoundTripKeepsEndpointMaps(t *testing.T) {
 		EndpointKeepAlive: map[sshconn.Endpoint]sshconn.KeepAliveConfig{
 			{Host: "jump", Port: 2222, User: "bob"}: {Interval: 15 * time.Second, UseTCP: true},
 		},
+		AcceptNewHostKeys: true,
+		InteractiveOnly:   true, InteractiveSFTP: true,
+		EndpointAcceptNewHostKeys: map[sshconn.Endpoint]bool{
+			{Host: "jump", Port: 2222, User: "bob"}: true,
+		},
 		Proxy: &sshconn.Proxy{Kind: sshconn.ProxySOCKS5, Address: "127.0.0.1:1080", Password: "pw"},
 	}
 	encoded, err := json.Marshal(ConfigFromSSH(original))
@@ -73,6 +78,9 @@ func TestConfigRoundTripKeepsEndpointMaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := wire.SSHConfig()
+	if !got.InteractiveOnly || !got.InteractiveSFTP {
+		t.Fatal("lost interactive-only SFTP policy")
+	}
 	target := sshconn.Endpoint{Host: "target", Port: 22, User: "alice"}
 	jump := sshconn.Endpoint{Host: "jump", Port: 2222, User: "bob"}
 	if got.Authentication[target].Methods != sshconn.AuthPublicKey || !got.Authentication[target].IdentitiesOnly {
@@ -84,22 +92,59 @@ func TestConfigRoundTripKeepsEndpointMaps(t *testing.T) {
 	if got.EndpointKeepAlive[jump].Interval != 15*time.Second || !got.EndpointKeepAlive[jump].UseTCP {
 		t.Fatalf("keepalive lost: %+v", got.EndpointKeepAlive)
 	}
+	if !got.AcceptNewHostKeys || !got.EndpointAcceptNewHostKeys[jump] {
+		t.Fatalf("accept-new lost: %t %+v", got.AcceptNewHostKeys, got.EndpointAcceptNewHostKeys)
+	}
 	if got.Proxy == nil || got.Proxy.Address != "127.0.0.1:1080" || got.Proxy.Password != "pw" {
 		t.Fatalf("proxy lost: %+v", got.Proxy)
 	}
 }
 
 func TestWireErrorKeepsSentinels(t *testing.T) {
+	seen := make(map[string]error, len(wireSentinels))
+	for _, entry := range wireSentinels {
+		if entry.kind == "" || entry.err == nil {
+			t.Fatalf("invalid wire sentinel entry: %+v", entry)
+		}
+		if prev, dup := seen[entry.kind]; dup {
+			t.Fatalf("duplicate wire error kind %q for %v and %v", entry.kind, prev, entry.err)
+		}
+		seen[entry.kind] = entry.err
+	}
+
 	for _, want := range []error{
+		sshconn.ErrCanceled,
+		sshconn.ErrHostKeyRejected,
+		sshconn.ErrHostKeyChanged,
+		sshconn.ErrTooManyAuthAttempts,
+		sshconn.ErrKeepAliveTimeout,
+		sshconn.ErrHandshakeTimeout,
 		sshconn.ErrAuthFailed,
 		sshconn.ErrDisconnected,
-		sshconn.ErrCanceled,
+		sshconn.ErrInteractiveOnly,
 		sshconn.ErrCommandOutputTooLarge,
+		sshconn.ErrCommandRefused,
+		sshconn.ErrIntegrationUnavailable,
+		sshconn.ErrIntegrationUnsupported,
+		sshconn.ErrProxyRefused,
+		sshconn.ErrKeepAliveUnsupported,
+		sshconn.ErrPingPending,
+		sshconn.ErrNotShareable,
+		sshconn.ErrSudoPasswordRequired,
+		sshconn.ErrSudoPasswordRefused,
+		sshconn.ErrSudoStartTimeout,
+		sshconn.ErrX11Refused,
 		io.EOF,
 		os.ErrNotExist,
+		os.ErrPermission,
+		os.ErrExist,
 	} {
 		wrapped := errors.Join(want, errors.New("detail"))
-		got := DecodeError(EncodeError(wrapped))
+		wire := EncodeError(wrapped)
+		if wire == nil || wire.Kind == "" {
+			t.Fatalf("EncodeError(%v) produced empty kind: %+v", want, wire)
+		}
+		got := DecodeError(wire)
 		if !errors.Is(got, want) {
 			t.Fatalf("errors.Is(%v, %v) = false", got, want)
 		}

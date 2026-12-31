@@ -28,7 +28,7 @@ type SFTPWindowMessages struct {
 	QueueRejectedFmt                                                                                                     string
 	Open, Title, Local, Remote, Path, Name, Size, Modified                                                               string
 	Upload, Download, DragHint, DragOutFailed, DropUpload, DropDownload                                                  string
-	SelectedFmt, CopyName, CopyPath, CopyCurrentPath, CopyFiles, CutFiles, PasteFiles                                    string
+	SelectedFmt, CopyName, CopyPath, CopyCurrentPath, CopyFiles, CutFiles, PasteFiles, NoFilesToPaste                    string
 	CalculatingSize, FolderSizeIncompleteFmt, FolderSizePartialFmt                                                       string
 	CalculateDirectorySize                                                                                               string
 	PropertiesTitle, PropertiesName, PropertiesPath, PropertiesType, PropertiesSize, PropertiesModified                  string
@@ -45,4 +45,11 @@ type SFTPWindowMessages struct {
 	LockPaneTab, UnlockPaneTab, CloseOtherPaneTabs, ClosePaneTabsToRight                                                 string
 	CloseLockedPaneTabTitle, CloseLockedPaneTabDescriptionFmt                                                            string
 	CopyToFmt, DirectAvailable, RelayRoute, DropTransferHint, Back                                                       string
+	ContainerFiles, ContainerHostFiles, ContainerMenuLoading, ContainerMenuEmpty                                         string
+	ContainerMenuFailedFmt, ContainerUnavailable, ContainerSwitchBusy, ContainerUnsupported                              string
+	ContainerNoEngine, ContainerPermissionDenied, ContainerSudoUnsupported                                               string
+	ContainerTerminalDropUnsupported                                                                                     string
+	ContainerItemsFmt                                                                                                    string
+	ContainerMenuSearchPlaceholder, ContainerMenuNoMatch                                                                 string
+	ContainerTitleFmt, ContainerTransferBadge                                                                            string
 }

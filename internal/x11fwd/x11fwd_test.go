@@ -549,17 +549,23 @@ func TestReachableDefaultDisplayWinsOverBuiltin(t *testing.T) {
 	defer listener.Close()
 	setups := make(chan Setup, 1)
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+		// Register probes the display first, so the listener accepts more than
+		// the forwarded channel: a probe connects and closes without a setup.
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				setup, err := ReadSetup(conn)
+				if err != nil {
+					return
+				}
+				setups <- setup
+				conn.Write([]byte("external-ready"))
+			}()
 		}
-		defer conn.Close()
-		setup, err := ReadSetup(conn)
-		if err != nil {
-			return
-		}
-		setups <- setup
-		conn.Write([]byte("external-ready"))
 	}()
 
 	p := sshPair(t)
@@ -603,6 +609,26 @@ func TestReachableDefaultDisplayWinsOverBuiltin(t *testing.T) {
 	// An explicit DISPLAY is the user's choice and does not fall back.
 	if _, err := hub.Register(Environ{Display: missing, GOOS: "darwin", ExplicitDisplay: true}); err == nil {
 		t.Fatal("explicit unreachable display fell back to builtin")
+	}
+}
+
+func TestExternalOnlyRejectsOwnedTCPDisplay(t *testing.T) {
+	hub := NewHub()
+	hub.SetBuiltin(&fakeBuiltin{
+		display: Display{Number: 0},
+		owns: func(display Display) bool {
+			return display.Network == "tcp" && display.Address == "127.0.0.1:6000"
+		},
+	})
+	for _, env := range []Environ{
+		{Display: ":0", GOOS: "windows", Server: ServerExternal},
+		{Display: "127.0.0.1:0", GOOS: "windows", Server: ServerExternal, ExplicitDisplay: true},
+	} {
+		grant, err := hub.Register(env)
+		var conflict *BuiltinDisplayError
+		if grant != nil || !errors.As(err, &conflict) || conflict.Address != "127.0.0.1:6000" {
+			t.Fatalf("display %q: grant issued=%t, err=%v", env.Display, grant != nil, err)
+		}
 	}
 }
 
